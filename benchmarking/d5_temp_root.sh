@@ -11,12 +11,21 @@
 # memory.max is a number, but never above the job_<id> level: higher levels
 # (slurmstepd.scope, system.slice) hold every job on the node, and on a shared
 # node their peak is not this job's. Log that level's memory.max, memory.peak
-# and oom_kill count (memory.events counts the level and everything below it).
+# and its whole memory.events line (hierarchical: the level and everything below
+# it). In memory.events, oom counts the times a limit at or below a level was
+# reached, while oom_kill counts processes killed by any OOM killer, the
+# node-wide one included. The cause is read from the job_<id> level's oom, which
+# covers every limit inside the job (the job's --mem and any step limit) even
+# when the logged level is a step below it: a kill with oom 0 there did not come
+# from this job's limits, as with a node-wide OOM on a shared node or a limit
+# set above the job. Assumes
+# hierarchical memory.events (the cgroup v2 default; not under the
+# memory_localevents mount option).
 # memory.peak includes tmpfs (the node-local temp root) and page cache, which
 # peak_rss_bytes does not, so it is an upper bound to size --mem from.
 # D5_CGROUP_ROOT and D5_PROC_CGROUP exist for tests.
 d5_log_memory_peak() {
-  local base="${D5_CGROUP_ROOT:-/sys/fs/cgroup}" rel dir max peak oom
+  local base="${D5_CGROUP_ROOT:-/sys/fs/cgroup}" rel dir max peak events oom oom_kill cause job_dir job_rest
   local by_hand="sacct MaxRSS excludes tmpfs, so add the temp root's peak size by hand before sizing --mem"
   rel="$(cut --delimiter=: --fields=3 "${D5_PROC_CGROUP:-/proc/self/cgroup}" 2>/dev/null | head --lines=1)"
   dir="${base}${rel}"
@@ -48,11 +57,24 @@ d5_log_memory_peak() {
     echo "cgroup: no numeric memory.max from ${base}${rel} up to its job level; leaf memory.peak: ${peak:-unreadable}; ${by_hand}" >&2
     return 0
   fi
-  oom="$(grep --max-count=1 '^oom_kill ' "${dir}/memory.events" 2>/dev/null | cut --delimiter=' ' --fields=2)"
+  events="$(paste --serial --delimiters=',' -- "${dir}/memory.events" 2>/dev/null)"
+  events="${events//,/, }"
+  job_rest="${rel#*/job_}"
+  job_dir="${base}${rel%%/job_*}/job_${job_rest%%/*}"
+  oom="$(grep --max-count=1 '^oom ' "${job_dir}/memory.events" 2>/dev/null | cut --delimiter=' ' --fields=2)"
+  oom_kill="$(grep --max-count=1 '^oom_kill ' "${dir}/memory.events" 2>/dev/null | cut --delimiter=' ' --fields=2)"
+  cause=""
+  if [[ "${oom}" =~ ^[0-9]+$ && "${oom_kill}" =~ ^[0-9]+$ ]] && ((oom_kill > 0)); then
+    if ((oom == 0)); then
+      cause="; oom_kill ${oom_kill} with job-level oom 0: the kill did not come from this job's limits (a node-wide OOM, or a limit above the job)"
+    else
+      cause="; job-level oom ${oom}: a limit in this job was reached"
+    fi
+  fi
   if peak="$(cat -- "${dir}/memory.peak" 2>/dev/null)" && [[ -n "${peak}" ]]; then
-    echo "cgroup memory at the limiting level ${dir}: memory.max ${max} bytes; memory.peak (RSS + tmpfs + page cache) ${peak} bytes; oom_kill ${oom:-unreadable}" >&2
+    echo "cgroup memory at the limiting level ${dir}: memory.max ${max} bytes; memory.peak (RSS + tmpfs + page cache) ${peak} bytes; memory.events ${events:-unreadable}${cause}" >&2
   else
-    echo "cgroup memory at the limiting level ${dir}: memory.max ${max} bytes; memory.peak unreadable (memory.current now $(cat -- "${dir}/memory.current" 2>/dev/null || echo unreadable), not a peak); oom_kill ${oom:-unreadable}; ${by_hand}" >&2
+    echo "cgroup memory at the limiting level ${dir}: memory.max ${max} bytes; memory.peak unreadable (memory.current now $(cat -- "${dir}/memory.current" 2>/dev/null || echo unreadable), not a peak); memory.events ${events:-unreadable}${cause}; ${by_hand}" >&2
   fi
 }
 
