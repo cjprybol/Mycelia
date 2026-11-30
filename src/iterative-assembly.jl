@@ -2582,6 +2582,17 @@ function mycelia_iterative_assemble(input_fastq::String;
                 freeze_streaks = zeros(Int, length(current_reads))
             end
 
+            # Release the previous pass's graph before building this one, so the
+            # two are never live together; on a large read set each is tens of GB.
+            # This changes no result. A completed pass sets both again below. If the
+            # memory check refuses the first pass of a rung, the run throws. If it
+            # refuses a later pass, the pass before it changed reads (after an
+            # unchanged pass this one rebuilds the same graph, which the check
+            # already admitted), so that graph was not reusable and the caller
+            # would have dropped it anyway.
+            final_pass_graph = nothing
+            final_pass_graph_reusable = false
+
             # Build qualmer graph from current read set
             if verbose
                 println("Building qualmer graph with k=$k...")
