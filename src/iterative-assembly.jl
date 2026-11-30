@@ -2583,13 +2583,16 @@ function mycelia_iterative_assemble(input_fastq::String;
             end
 
             # Release the previous pass's graph before building this one, so the
-            # two are never live together; on a large read set each is tens of GB.
-            # This changes no result. A completed pass sets both again below. If the
-            # memory check refuses the first pass of a rung, the run throws. If it
-            # refuses a later pass, the pass before it changed reads (after an
-            # unchanged pass this one rebuilds the same graph, which the check
-            # already admitted), so that graph was not reusable and the caller
-            # would have dropped it anyway.
+            # two are never both reachable; on a large read set each is tens of GB.
+            # What reaches finalize through these variables is unchanged: a
+            # completed pass sets both again below; a refused first pass of a fresh
+            # rung throws; a refused later pass follows a pass that changed reads
+            # (an unchanged pass would rebuild a graph the check already admitted),
+            # whose graph was not reusable and would have been dropped anyway.
+            # Decisions inside the pass can change: the live-heap fit checks of the
+            # :frontier_budgeted schedule (_indel_graph_variants_fit_memory) no
+            # longer count the old graph once a collection has run, so near
+            # memory_limit they may admit a decode or graph variant they refused.
             final_pass_graph = nothing
             final_pass_graph_reusable = false
 
