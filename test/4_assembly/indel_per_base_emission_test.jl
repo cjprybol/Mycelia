@@ -9,7 +9,7 @@
 #   uses. `path_emissions` reproduces the kernel's emission recurrence (a
 #   whole-unit seed with `count_length_penalty = false`, then one new base per
 #   column). It pins the helper's value, that the canonical branch of the helper
-#   charges the same value when the node is stored reverse-complemented, and
+#   charges the same value whichever orientation the node is stored in, and
 #   that the per-base gate is on for this graph's label type on a
 #   default-emission config (the kind the decoder builds). It does not run the
 #   decoder.
@@ -25,7 +25,9 @@
 #   broken. The canonical indel decode currently returns a shorter read whose
 #   consecutive k-mers do not overlap (`path_to_sequence` warns "no (k-1)
 #   overlap") instead of the truth. When that is fixed these become unexpected
-#   passes and should be switched to `Test.@test`.
+#   passes and should be switched to `Test.@test`. Until then a kernel call
+#   site that passed the wrong strand mode to the emission helper would only be
+#   caught by these broken cases.
 import Test
 import Mycelia
 import FASTX
@@ -107,22 +109,24 @@ Test.@testset "per-base match emission charges one substitution once; indel deco
     Test.@test isapprox(own_emission - truth_emission, single_mismatch; atol = 0.05)
 
     # The canonical branch of the helper (the one canonical decoding uses) picks
-    # the node orientation that matches the observation, so a node stored as its
-    # canonical form must be charged what the singlestrand path charges for the
-    # truth k-mer, in every column, including the edited one.
+    # the node orientation that matches the observation, so a node stored either
+    # as the truth k-mer or as its reverse complement must be charged what the
+    # singlestrand path charges for the truth k-mer. Both stored orientations are
+    # checked in every column, including the edited one, whatever the seed.
     n_columns = length(observed) - k + 1
-    truth_kmers = [Kmers.DNAKmer{k}(truth[i:(i + k - 1)]) for i in 1:n_columns]
-    stored_flipped = [BioSequences.canonical(kmer) != kmer for kmer in truth_kmers]
-    Test.@test any(stored_flipped[2:end])
-    canonical_mismatches = [i
-                            for i in 2:n_columns
-                            if !isapprox(
-        Mycelia._call_viterbi_new_base_emission_logp(graph, config,
-            quality_observation(observed, i),
-            BioSequences.canonical(truth_kmers[i]), :DNA, :canonical),
-        Mycelia._call_viterbi_new_base_emission_logp(graph, config,
-            quality_observation(observed, i), truth_kmers[i], :DNA, :singlestrand);
-        rtol = 1e-12)]
+    canonical_mismatches = Tuple{Int, Symbol}[]
+    for i in 2:n_columns
+        truth_kmer = Kmers.DNAKmer{k}(truth[i:(i + k - 1)])
+        reference = Mycelia._call_viterbi_new_base_emission_logp(graph, config,
+            quality_observation(observed, i), truth_kmer, :DNA, :singlestrand)
+        for (stored, label) in ((truth_kmer, :as_is),
+            (BioSequences.reverse_complement(truth_kmer), :reverse_complemented))
+            charged = Mycelia._call_viterbi_new_base_emission_logp(graph, config,
+                quality_observation(observed, i), stored, :DNA, :canonical)
+            isapprox(charged, reference; rtol = 1e-12) ||
+                push!(canonical_mismatches, (i, label))
+        end
+    end
     Test.@test isempty(canonical_mismatches)
 
     cases = [(mode, kind, false) for mode in (:singlestrand, :canonical)
@@ -141,13 +145,17 @@ Test.@testset "per-base match emission charges one substitution once; indel deco
                 vcat(reads, [record]), k; mode = mode)
             result = Mycelia.try_viterbi_path_improvement(
                 record, decode_graph, k; graph_mode = mode, indel_params = indel_params)
-            Test.@test result !== nothing
-            if result !== nothing
-                corrected = FASTX.sequence(String, first(result))
-                if mode == :canonical
-                    Test.@test_broken corrected == expected
-                else
-                    Test.@test corrected == expected
+            if mode == :canonical
+                # One broken assertion covers both conditions, so the current wrong
+                # (but non-nothing) result is not pinned as correct, and a partial
+                # fix that rejects the bad path and returns `nothing` stays broken
+                # rather than failing.
+                Test.@test_broken result !== nothing &&
+                                  FASTX.sequence(String, first(result)) == expected
+            else
+                Test.@test result !== nothing
+                if result !== nothing
+                    Test.@test FASTX.sequence(String, first(result)) == expected
                 end
             end
         end
