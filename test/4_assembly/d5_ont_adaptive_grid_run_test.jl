@@ -676,14 +676,67 @@ Test.@testset "D5 grid runner" begin
             Test.@test occursin("limiting level $(job):", mlog)
             Test.@test occursin("memory.max 1000 bytes", mlog)
             Test.@test occursin("memory.peak (RSS + tmpfs + page cache) 900 bytes", mlog)
-            Test.@test occursin("oom_kill 1", mlog)
+            # The whole memory.events line is logged, and a kill with oom > 0 is
+            # attributed to the job's limits (the job-level oom count).
+            Test.@test occursin(
+                "memory.events low 0, high 0, max 3, oom 2, oom_kill 1; job-level oom 2: a limit in this job was reached",
+                mlog)
+            # A kill with job-level oom 0 did not come from this job's limits.
+            write(joinpath(job, "memory.events"), "low 0\nhigh 0\nmax 0\noom 0\noom_kill 1\n")
+            mlog = memory_log()
+            Test.@test occursin(
+                "oom_kill 1 with job-level oom 0: the kill did not come from this job's limits (a node-wide OOM, or a limit above the job)",
+                mlog)
+            Test.@test !occursin("was reached", mlog)
+            # No oom line: no cause is stated rather than reading it as oom 0.
+            write(joinpath(job, "memory.events"), "low 0\nmax 0\noom_kill 1\n")
+            mlog = memory_log()
+            Test.@test occursin("memory.events low 0, max 0, oom_kill 1\n", mlog)
+            Test.@test !occursin("the kill", mlog)
+            Test.@test !occursin("was reached", mlog)
+            # No kill: the counters are logged and no cause is stated.
+            write(joinpath(job, "memory.events"), "low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\n")
+            mlog = memory_log()
+            Test.@test occursin("memory.events low 0, high 0, max 0, oom 0, oom_kill 0\n", mlog)
+            Test.@test !occursin("the kill", mlog)
+            Test.@test !occursin("was reached", mlog)
+            # No memory.events: reported as unreadable, with no cause.
+            mv(joinpath(job, "memory.events"), joinpath(job, "memory.events.off"))
+            mlog = memory_log()
+            Test.@test occursin("memory.events unreadable\n", mlog)
+            Test.@test !occursin("the kill", mlog)
+            write(joinpath(job, "memory.events"), "low 0\nhigh 0\nmax 3\noom 2\noom_kill 1\n")
+            rm(joinpath(job, "memory.events.off"))
             # No memory.peak at the limiting level (kernel < 5.19): memory.current,
             # labelled as not a peak, and the by-hand advice.
             mv(joinpath(job, "memory.peak"), joinpath(job, "memory.peak.off"))
             mlog = memory_log()
             Test.@test occursin("memory.peak unreadable (memory.current now 800", mlog)
+            Test.@test occursin(
+                "memory.events low 0, high 0, max 3, oom 2, oom_kill 1; job-level oom 2: a limit in this job was reached; sacct",
+                mlog)
             Test.@test occursin("by hand", mlog)
             mv(joinpath(job, "memory.peak.off"), joinpath(job, "memory.peak"))
+            # A limit on step_batch makes it the logged level, but the cause still
+            # comes from the job level: a kill by the job's --mem leaves the step's
+            # own oom at 0 and is still attributed to the job.
+            step = joinpath(job, "step_batch")
+            write(joinpath(step, "memory.max"), "500\n")
+            write(joinpath(step, "memory.peak"), "400\n")
+            write(joinpath(step, "memory.events"), "low 0\nhigh 0\nmax 0\noom 0\noom_kill 1\n")
+            mlog = memory_log()
+            Test.@test occursin("limiting level $(step):", mlog)
+            Test.@test occursin(
+                "memory.events low 0, high 0, max 0, oom 0, oom_kill 1; job-level oom 2: a limit in this job was reached",
+                mlog)
+            Test.@test !occursin("node-wide", mlog)
+            write(joinpath(job, "memory.events"), "low 0\nhigh 0\nmax 0\noom 0\noom_kill 1\n")
+            mlog = memory_log()
+            Test.@test occursin("job-level oom 0: the kill did not come from this job's limits", mlog)
+            write(joinpath(job, "memory.events"), "low 0\nhigh 0\nmax 3\noom 2\noom_kill 1\n")
+            for name in ("memory.max", "memory.peak", "memory.events")
+                rm(joinpath(step, name))
+            end
             # No numeric limit up to the job level: the walk stops there and does not
             # report the node-wide level above it.
             write(joinpath(job, "memory.max"), "max\n")
