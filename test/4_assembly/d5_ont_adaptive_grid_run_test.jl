@@ -677,15 +677,15 @@ Test.@testset "D5 grid runner" begin
             Test.@test occursin("memory.max 1000 bytes", mlog)
             Test.@test occursin("memory.peak (RSS + tmpfs + page cache) 900 bytes", mlog)
             # The whole memory.events line is logged, and a kill with oom > 0 is
-            # attributed to a limit at or below this level.
+            # attributed to the job's limits (the job-level oom count).
             Test.@test occursin(
                 "memory.events low 0, high 0, max 3, oom 2, oom_kill 1; job-level oom 2: a limit in this job was reached",
                 mlog)
-            # A kill with oom 0 did not come from this level's limit.
+            # A kill with job-level oom 0 did not come from this job's limits.
             write(joinpath(job, "memory.events"), "low 0\nhigh 0\nmax 0\noom 0\noom_kill 1\n")
             mlog = memory_log()
             Test.@test occursin(
-                "oom_kill 1 with job-level oom 0: the kill did not come from this job's limits (a node-wide OOM)",
+                "oom_kill 1 with job-level oom 0: the kill did not come from this job's limits (a node-wide OOM, or a limit above the job)",
                 mlog)
             Test.@test !occursin("was reached", mlog)
             # No oom line: no cause is stated rather than reading it as oom 0.

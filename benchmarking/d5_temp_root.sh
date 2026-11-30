@@ -17,7 +17,8 @@
 # node-wide one included. The cause is read from the job_<id> level's oom, which
 # covers every limit inside the job (the job's --mem and any step limit) even
 # when the logged level is a step below it: a kill with oom 0 there did not come
-# from this job's limits, as with a node-wide OOM on a shared node. Assumes
+# from this job's limits, as with a node-wide OOM on a shared node or a limit
+# set above the job. Assumes
 # hierarchical memory.events (the cgroup v2 default; not under the
 # memory_localevents mount option).
 # memory.peak includes tmpfs (the node-local temp root) and page cache, which
@@ -65,7 +66,7 @@ d5_log_memory_peak() {
   cause=""
   if [[ "${oom}" =~ ^[0-9]+$ && "${oom_kill}" =~ ^[0-9]+$ ]] && ((oom_kill > 0)); then
     if ((oom == 0)); then
-      cause="; oom_kill ${oom_kill} with job-level oom 0: the kill did not come from this job's limits (a node-wide OOM)"
+      cause="; oom_kill ${oom_kill} with job-level oom 0: the kill did not come from this job's limits (a node-wide OOM, or a limit above the job)"
     else
       cause="; job-level oom ${oom}: a limit in this job was reached"
     fi
