@@ -2493,3 +2493,65 @@ Test.@testset "Buffered frontier successors on an unindexed vertex" begin
         Mycelia.Rhizomorph.Forward) ==
                [Mycelia.Rhizomorph.Forward, Mycelia.Rhizomorph.Reverse]
 end
+
+Test.@testset "Indel frontier probe metrics on a branching graph match master" begin
+    # Values printed by this same probe at master f90d06fe, before the successor
+    # buffer was introduced, and reproduced unchanged after it. A layered graph
+    # with converging paths and a 10% error model with insertions and deletions
+    # exercises the M step and both deletion relaxations.
+    graph = MetaGraphsNext.MetaGraph(
+        Graphs.DiGraph();
+        label_type = String,
+        vertex_data_type = Any,
+        edge_data_type = Mycelia.Rhizomorph.StrandWeightedEdgeData,
+        weight_function = Mycelia.Rhizomorph.edge_data_weight,
+        default_weight = 0.0,
+    )
+    edges = [
+        ("root", "a1"), ("root", "a2"),
+        ("a1", "b1"), ("a1", "b2"), ("a2", "b2"), ("a2", "b3"),
+        ("b1", "c1"), ("b2", "c1"), ("b2", "c2"), ("b3", "c2"),
+        ("c1", "d1"), ("c2", "d1"),
+    ]
+    for (source, target) in edges
+        haskey(graph, source) || (graph[source] = nothing)
+        haskey(graph, target) || (graph[target] = nothing)
+        graph[source, target] = Mycelia.Rhizomorph.StrandWeightedEdgeData(
+            1.0, Mycelia.Rhizomorph.Forward, Mycelia.Rhizomorph.Forward)
+    end
+    config = Mycelia.ViterbiCorrectionConfig(
+        error_rate = 0.10,
+        strand_mode = :singlestrand,
+        indel_moves = true,
+        insertion_fraction = 0.30,
+        deletion_fraction = 0.30,
+        insertion_extend_probability = 0.10,
+        deletion_extend_probability = 0.10,
+        deletion_max_run = 3,
+        max_insertion_run = 3,
+        band_width = 4,
+        beam_width = typemax(Int),
+        target_vertex = nothing,
+    )
+    observation = ["root", "a1", "b2", "c1", "d1"]
+    # (work_limit, reason, frontier_area, edge_expansions, peak_frontier,
+    #  completed_columns, frontier_work)
+    expected = [
+        (typemax(Int), :complete, 131, 184, 42, 5, 315),
+        (10, :work_limit, 8, 10, 8, 1, 18),
+        (25, :work_limit, 8, 18, 8, 1, 26),
+        (40, :work_limit, 8, 33, 8, 1, 41),
+        (60, :work_limit, 27, 40, 19, 2, 67),
+    ]
+    for (work_limit, reason, area, expansions, peak, columns, work) in expected
+        metrics = Mycelia._probe_indel_frontier(
+            graph, observation, :TOKEN;
+            config = config, strand_mode = :singlestrand, work_limit = work_limit)
+        Test.@test metrics.reason == reason
+        Test.@test metrics.frontier_area == area
+        Test.@test metrics.edge_expansions == expansions
+        Test.@test metrics.peak_frontier == peak
+        Test.@test metrics.completed_columns == columns
+        Test.@test metrics.frontier_work == work
+    end
+end
