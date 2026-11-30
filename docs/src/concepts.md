@@ -172,7 +172,7 @@ plot_quality_distribution(quality_scores)
 
 | Application | K-mer Size | Matrix Type | Use Case |
 |-------------|------------|-------------|----------|
-| Error Correction | 15-21 | Dense | Remove sequencing errors |
+| Error Correction | 15-21 | Sparse | Remove sequencing errors |
 | Assembly | 25-31 | Sparse | Genome assembly |
 | Repeat Detection | 31-51 | Sparse | Identify repetitive elements |
 | Contamination | 21-31 | Sparse | Detect foreign DNA |

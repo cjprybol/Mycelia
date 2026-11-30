@@ -7,7 +7,6 @@ datasets.
 
 ## HPC CI Status
 
-
 The lightweight GitHub Actions CI on `master` remains the default merge gate.
 Results from `ci/hpc/run_hpc_ci.sh` can be published separately with
 `bash ci/hpc/publish_hpc_results.sh`, which writes an `hpc-results` branch
