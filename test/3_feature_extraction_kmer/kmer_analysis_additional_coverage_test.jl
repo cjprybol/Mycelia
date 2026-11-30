@@ -1077,7 +1077,7 @@ Test.@testset "K-mer Analysis Additional Coverage" begin
                 (label = "aa", alphabet = :AA, k = 4, sequence = "ACDEFGHIK",
                     stem = ".aa4mer_rarefaction")
             )
-            for case in passthrough_cases
+            Test.@testset "$(case.label)" for case in passthrough_cases
                 passthrough_fasta = joinpath(temp_dir, "passthrough_$(case.label).fasta")
                 Mycelia.write_fasta(
                     outfile = passthrough_fasta,
@@ -1099,6 +1099,8 @@ Test.@testset "K-mer Analysis Additional Coverage" begin
                             output_dir = requested_output_dir
                         )
                     end
+                    # These two pin the returned path, which never depended on the fix;
+                    # the leak and per-extension checks below are what test it.
                     Test.@test isfile(passthrough_result)
                     Test.@test dirname(passthrough_result) == requested_output_dir
 

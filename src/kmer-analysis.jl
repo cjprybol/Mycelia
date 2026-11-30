@@ -931,12 +931,14 @@ Generates and saves k-mer counts for a list of FASTA files for a single k.
 - `fastas`: List of FASTA file paths.
 - `k`: Value of k (e.g., 9).
 - `output_dir`: (optional) Directory for all outputs (default: current directory).
-- `filename`: (optional) Full file name for output (default: 
+- `filename`: (optional) File name for the results, relative to `output_dir`; include
+    the `.jld2` extension (default:
     `"{Mycelia.normalized_current_date()}.{lowercase(string(alphabet))}{k}mers.jld2"`).
 
 # Output
-Returns the path to the `.jld2` results file in `output_dir`. If that file already
-exists, nothing is recomputed or written. Otherwise the counts are saved there, and
+Returns `joinpath(output_dir, filename)`. If that file already exists, nothing is
+recomputed or written, even if it was produced from different `fastas` (the default
+name encodes only the date, alphabet, and k). Otherwise the counts are saved there, and
 on the sparse paths (`:DNA`/`:RNA` with `k > 9`, `:AA` with `k > 3`) a rarefaction
 table (`.tsv`) and its plot (`.png`, `.pdf`, `.svg`) are also written to `output_dir`.
 """
@@ -1041,7 +1043,7 @@ the result is loaded and returned. If `force` is true or the file does not exist
 - `NamedTuple{(:kmers, :counts, :rarefaction_data_path)}`:
     - `kmers`: A sorted `Vector` of unique kmer objects.
     - `counts`: A `SparseArrays.SparseMatrixCSC{V, Int}` storing kmer counts.
-    - `rarefaction_data_path`: Path where the rarefaction TSV is written; the file exists only when rarefaction data was collected.
+    - `rarefaction_data_path`: Path for the rarefaction TSV. The file is written only when rarefaction data is collected: `skip_rarefaction_data` is false and either `skip_rarefaction_plot` is false or progress bars are shown. When results are loaded from an existing `result_file`, this is the path recorded by the run that saved it.
 
 # Raises
 - `ErrorException`: If input `fasta_list` is empty, alphabet is invalid, or required Kmer/counting functions are not found.

@@ -7,11 +7,10 @@ datasets.
 
 ## HPC CI Status
 
-[![HPC Coverage](https://codecov.io/github/cjprybol/Mycelia/graph/badge.svg?token=0ZQSER2FLR&flag=hpc-extended)](https://codecov.io/github/cjprybol/Mycelia?flag=hpc-extended)
 
 The lightweight GitHub Actions CI on `master` remains the default merge gate.
-Extended HPC validation can be published separately from `ci/hpc/run_hpc_ci.sh`
-via `bash ci/hpc/publish_hpc_results.sh`, which writes an `hpc-results` branch
+Results from `ci/hpc/run_hpc_ci.sh` can be published separately with
+`bash ci/hpc/publish_hpc_results.sh`, which writes an `hpc-results` branch
 with:
 
 - `latest-hpc-results.json` for the full machine-readable run summary
@@ -19,12 +18,12 @@ with:
 - `latest-benchmarks.json` for the Shields HPC benchmark badge endpoint
 - `latest-meta.json` for commit, timestamp, and cluster metadata
 
-The `hpc-results` branch is not currently published, so the HPC test and
-benchmark badges are omitted.
+The `hpc-results` branch is not currently published, and the `hpc-extended`
+Codecov flag currently reports no coverage, so no HPC status badges are shown.
 
-The raw branch history keeps one archived directory per commit so published
-status can be traced back to a specific HPC run without committing bulky logs or
-benchmark artifacts to the main repository history.
+When published, the branch keeps one archived directory per commit, so a
+published status can be traced back to a specific HPC run without committing
+bulky logs or benchmark artifacts to the main repository history.
 
 ## Standard Assembler Fixtures
 

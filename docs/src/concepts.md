@@ -183,8 +183,8 @@ plot_quality_distribution(quality_scores)
 # Count k-mers
 count_kmers("reads.fastq", k=21)
 
-# Dense vs sparse counting
-fasta_list_to_dense_kmer_counts(fasta_list=files, k=21, alphabet=:DNA)
+# Dense vs sparse counting (dense accepts k <= 11 for :DNA/:RNA, k <= 5 for :AA)
+fasta_list_to_dense_kmer_counts(fasta_list=files, k=9, alphabet=:DNA)
 fasta_list_to_sparse_kmer_counts(fasta_list=files, k=21, alphabet=:DNA)
 
 # K-mer spectrum analysis
