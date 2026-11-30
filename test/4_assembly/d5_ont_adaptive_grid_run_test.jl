@@ -676,7 +676,31 @@ Test.@testset "D5 grid runner" begin
             Test.@test occursin("limiting level $(job):", mlog)
             Test.@test occursin("memory.max 1000 bytes", mlog)
             Test.@test occursin("memory.peak (RSS + tmpfs + page cache) 900 bytes", mlog)
-            Test.@test occursin("oom_kill 1", mlog)
+            # The whole memory.events line is logged, and a kill with oom > 0 is
+            # attributed to a limit at or below this level.
+            Test.@test occursin(
+                "memory.events low 0, high 0, max 3, oom 2, oom_kill 1; oom 2: a limit at or below this level was reached",
+                mlog)
+            # A kill with oom 0 did not come from this level's limit.
+            write(joinpath(job, "memory.events"), "low 0\nhigh 0\nmax 0\noom 0\noom_kill 1\n")
+            mlog = memory_log()
+            Test.@test occursin(
+                "oom_kill 1 with oom 0: the kill did not come from a limit at or below this level",
+                mlog)
+            Test.@test !occursin("was reached", mlog)
+            # No kill: the counters are logged and no cause is stated.
+            write(joinpath(job, "memory.events"), "low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\n")
+            mlog = memory_log()
+            Test.@test occursin("memory.events low 0, high 0, max 0, oom 0, oom_kill 0\n", mlog)
+            Test.@test !occursin("the kill", mlog)
+            Test.@test !occursin("was reached", mlog)
+            # No memory.events: reported as unreadable, with no cause.
+            mv(joinpath(job, "memory.events"), joinpath(job, "memory.events.off"))
+            mlog = memory_log()
+            Test.@test occursin("memory.events unreadable\n", mlog)
+            Test.@test !occursin("the kill", mlog)
+            write(joinpath(job, "memory.events"), "low 0\nhigh 0\nmax 3\noom 2\noom_kill 1\n")
+            rm(joinpath(job, "memory.events.off"))
             # No memory.peak at the limiting level (kernel < 5.19): memory.current,
             # labelled as not a peak, and the by-hand advice.
             mv(joinpath(job, "memory.peak"), joinpath(job, "memory.peak.off"))
