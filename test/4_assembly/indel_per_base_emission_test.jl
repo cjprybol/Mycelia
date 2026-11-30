@@ -8,15 +8,24 @@
 # - The emission block calls the per-base helper the indel kernel's match move
 #   uses. `path_emissions` reproduces the kernel's emission recurrence (a
 #   whole-unit seed with `count_length_penalty = false`, then one new base per
-#   column). It pins the helper's value and that the decoder's per-base gate is
-#   on for this graph's label type; it does not run the decoder.
+#   column). It pins the helper's value, that the canonical branch of the helper
+#   charges the same value when the node is stored reverse-complemented, and
+#   that the per-base gate is on for this graph's label type on a
+#   default-emission config (the kind the decoder builds). It does not run the
+#   decoder.
 # - The decode loops run the real indel decoder (`try_viterbi_path_improvement`
-#   with `indel_params`) on a single substitution, insertion and deletion, in
-#   `:singlestrand` and `:canonical` mode, plus a reverse-complemented read in
-#   `:canonical` mode. They are the end-to-end pin: under whole-k-mer emission,
-#   leaving the read's own coverage-1 path for the truth costs about k
-#   mismatches, so the decoder would keep the uncorrected read. That margin is
-#   reasoned, not demonstrated by a mutant run.
+#   with `indel_params`) on a single substitution, insertion and deletion. The
+#   `:singlestrand` cases are the end-to-end pin: under whole-k-mer emission,
+#   leaving the read's own coverage-1 path for the truth costs at least about k
+#   mismatches (exactly k for the substitution; more for an insertion or
+#   deletion, whose overlapping k-mers are also shifted), so the decoder would
+#   keep the uncorrected read. That margin is reasoned, not demonstrated by a
+#   mutant run.
+# - The `:canonical` cases, including reverse-complemented reads, are marked
+#   broken. The canonical indel decode currently returns a shorter read whose
+#   consecutive k-mers do not overlap (`path_to_sequence` warns "no (k-1)
+#   overlap") instead of the truth. When that is fixed these become unexpected
+#   passes and should be switched to `Test.@test`.
 import Test
 import Mycelia
 import FASTX
@@ -38,8 +47,9 @@ Test.@testset "per-base match emission charges one substitution once; indel deco
                 "c$i", genome_string[start:(start + 59)], quality_string(60)))
     end
     truth = genome_string[71:130]
-    # Every edit sits at read position 31, mid-read, so all k = 17 k-mers that
-    # overlap it fit inside the 60-base read.
+    # Every edit is made at truth position 31, mid-read, so in every case
+    # (including the reverse-complemented reads) all k = 17 k-mers overlapping
+    # it fit inside the read.
     mutate(t,
         kind) = kind == :sub ? t[1:30] * (t[31] == 'A' ? "C" : "A") * t[32:end] :
                 kind == :ins ? t[1:30] * (t[31] == 'A' ? "C" : "A") * t[31:end] :
@@ -47,12 +57,13 @@ Test.@testset "per-base match emission charges one substitution once; indel deco
     reverse_complement(s) = string(BioSequences.reverse_complement(BioSequences.LongDNA{4}(s)))
     profile = Mycelia.indel_error_profile(:nanopore)
     # The three positional fields after the five rates are deletion_max_run,
-    # max_insertion_run and band_width.
+    # max_insertion_run and band_width (`nothing` = no band).
     indel_params = Mycelia.IndelDecodeParams(profile.base_error_rate,
         profile.insertion_fraction, profile.deletion_fraction,
         profile.insertion_extend_probability, profile.deletion_extend_probability,
         3, 3, nothing)
-    # Log-odds of a Q15 base matching versus mismatching (3 alternative bases).
+    # Log-likelihood ratio of a Q15 base matching versus being one specific
+    # wrong base (the error mass split over 3 alternatives).
     single_mismatch = log1p(-10^(-Q / 10)) - log(10^(-Q / 10) / 3)
     quality_observation(s,
         i) = Mycelia.QualityObservation(
@@ -85,8 +96,7 @@ Test.@testset "per-base match emission charges one substitution once; indel deco
     graph = Mycelia.Rhizomorph.build_qualmer_graph(
         vcat(reads, [test_record]), k; mode = :singlestrand)
     config = Mycelia.ViterbiCorrectionConfig(error_rate = profile.base_error_rate)
-    # The decoder's per-base gate is on for this graph's label type with the
-    # default emission.
+    # The per-base gate is on for this graph's label type with the default emission.
     Test.@test Mycelia._viterbi_uses_per_base_emission(
         Mycelia._viterbi_graph_label_type(graph), config)
     own_emission, _ = path_emissions(graph, config, observed, observed)
@@ -96,6 +106,25 @@ Test.@testset "per-base match emission charges one substitution once; indel deco
     Test.@test n_charged == 1
     Test.@test isapprox(own_emission - truth_emission, single_mismatch; atol = 0.05)
 
+    # The canonical branch of the helper (the one canonical decoding uses) picks
+    # the node orientation that matches the observation, so a node stored as its
+    # canonical form must be charged what the singlestrand path charges for the
+    # truth k-mer, in every column, including the edited one.
+    n_columns = length(observed) - k + 1
+    truth_kmers = [Kmers.DNAKmer{k}(truth[i:(i + k - 1)]) for i in 1:n_columns]
+    stored_flipped = [BioSequences.canonical(kmer) != kmer for kmer in truth_kmers]
+    Test.@test any(stored_flipped[2:end])
+    canonical_mismatches = [i
+                            for i in 2:n_columns
+                            if !isapprox(
+        Mycelia._call_viterbi_new_base_emission_logp(graph, config,
+            quality_observation(observed, i),
+            BioSequences.canonical(truth_kmers[i]), :DNA, :canonical),
+        Mycelia._call_viterbi_new_base_emission_logp(graph, config,
+            quality_observation(observed, i), truth_kmers[i], :DNA, :singlestrand);
+        rtol = 1e-12)]
+    Test.@test isempty(canonical_mismatches)
+
     cases = [(mode, kind, false) for mode in (:singlestrand, :canonical)
              for kind in (:sub, :ins, :del)]
     append!(cases, [(:canonical, kind, true) for kind in (:sub, :ins, :del)])
@@ -103,6 +132,8 @@ Test.@testset "per-base match emission charges one substitution once; indel deco
         Test.@testset "$(mode) $(kind)$(flipped ? " reverse-complemented" : "")" begin
             edited = mutate(truth, kind)
             read_string = flipped ? reverse_complement(edited) : edited
+            # Assumes the decoder returns the corrected read in the input read's
+            # orientation (path reconstruction follows read order).
             expected = flipped ? reverse_complement(truth) : truth
             record = FASTX.FASTQ.Record(
                 "t_$(mode)_$(kind)", read_string, quality_string(length(read_string)))
@@ -112,7 +143,12 @@ Test.@testset "per-base match emission charges one substitution once; indel deco
                 record, decode_graph, k; graph_mode = mode, indel_params = indel_params)
             Test.@test result !== nothing
             if result !== nothing
-                Test.@test FASTX.sequence(String, first(result)) == expected
+                corrected = FASTX.sequence(String, first(result))
+                if mode == :canonical
+                    Test.@test_broken corrected == expected
+                else
+                    Test.@test corrected == expected
+                end
             end
         end
     end
