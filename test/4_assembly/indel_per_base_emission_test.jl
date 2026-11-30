@@ -1,8 +1,22 @@
-# Pin: the indel pair-HMM match move emits one new base, not the whole k-mer.
-# Written against the decoder-repair series (landed in #497, per-base emission).
-# The whole-k-mer helper `_call_viterbi_state_emission_logp` and its
-# `count_length_penalty` keyword are still on master, so the old-vs-new
-# comparison below is kept.
+# Pin: per-base match emission (introduced in #497, e60db11a).
+#
+# After its seed k-mer, the indel decoder's match move charges only the read
+# base it consumes, so one substitution costs one per-base mismatch (about
+# 4.52 nats at Q15), not one per overlapping k-mer.
+#
+# What each part checks:
+# - The emission block calls the per-base helper the indel kernel's match move
+#   uses. `path_emissions` reproduces the kernel's emission recurrence (a
+#   whole-unit seed with `count_length_penalty = false`, then one new base per
+#   column). It pins the helper's value and that the decoder's per-base gate is
+#   on for this graph's label type; it does not run the decoder.
+# - The decode loops run the real indel decoder (`try_viterbi_path_improvement`
+#   with `indel_params`) on a single substitution, insertion and deletion, in
+#   `:singlestrand` and `:canonical` mode, plus a reverse-complemented read in
+#   `:canonical` mode. They are the end-to-end pin: under whole-k-mer emission,
+#   leaving the read's own coverage-1 path for the truth costs about k
+#   mismatches, so the decoder would keep the uncorrected read. That margin is
+#   reasoned, not demonstrated by a mutant run.
 import Test
 import Mycelia
 import FASTX
@@ -10,69 +24,96 @@ import BioSequences
 import Random
 import Kmers
 
-Test.@testset "indel match move emits one base, not k" begin
-    R = Mycelia.Rhizomorph
+Test.@testset "per-base match emission charges one substitution once; indel decoder corrects sub/ins/del" begin
     k = 17
     Q = 15
     rng = Random.MersenneTwister(11)
-    G = BioSequences.randdnaseq(rng, 200)
-    gs = string(G)
-    qs(n) = repeat(Char(Q + 33), n)
+    genome_string = string(BioSequences.randdnaseq(rng, 200))
+    quality_string(n) = repeat(Char(Q + 33), n)
     reads = FASTX.FASTQ.Record[]
     for i in 1:60
-        s = rand(rng, 1:141)
-        push!(reads, FASTX.FASTQ.Record("c$i", gs[s:s+59], qs(60)))
+        start = rand(rng, 1:141)
+        push!(reads,
+            FASTX.FASTQ.Record(
+                "c$i", genome_string[start:(start + 59)], quality_string(60)))
     end
-    truth = gs[71:130]
-    mutate(t, kind) = kind == :sub ? t[1:30] * (t[31] == 'A' ? "C" : "A") * t[32:end] :
-                      kind == :ins ? t[1:30] * (t[31] == 'A' ? "C" : "A") * t[31:end] :
-                      kind == :del ? t[1:30] * t[32:end] : t
+    truth = genome_string[71:130]
+    # Every edit sits at read position 31, mid-read, so all k = 17 k-mers that
+    # overlap it fit inside the 60-base read.
+    mutate(t,
+        kind) = kind == :sub ? t[1:30] * (t[31] == 'A' ? "C" : "A") * t[32:end] :
+                kind == :ins ? t[1:30] * (t[31] == 'A' ? "C" : "A") * t[31:end] :
+                kind == :del ? t[1:30] * t[32:end] : t
+    reverse_complement(s) = string(BioSequences.reverse_complement(BioSequences.LongDNA{4}(s)))
     profile = Mycelia.indel_error_profile(:nanopore)
-    ip = Mycelia.IndelDecodeParams(profile.base_error_rate, profile.insertion_fraction,
-        profile.deletion_fraction, profile.insertion_extend_probability,
-        profile.deletion_extend_probability, 3, 3, nothing)
+    # The three positional fields after the five rates are deletion_max_run,
+    # max_insertion_run and band_width.
+    indel_params = Mycelia.IndelDecodeParams(profile.base_error_rate,
+        profile.insertion_fraction, profile.deletion_fraction,
+        profile.insertion_extend_probability, profile.deletion_extend_probability,
+        3, 3, nothing)
+    # Log-odds of a Q15 base matching versus mismatching (3 alternative bases).
     single_mismatch = log1p(-10^(-Q / 10)) - log(10^(-Q / 10) / 3)
-    qobs(s, i) = Mycelia.QualityObservation(Kmers.DNAKmer{k}(s[i:i+k-1]), UInt8.(fill(Q, k)))
-    function path_emissions(graph, cfg, observed, hidden)
+    quality_observation(s,
+        i) = Mycelia.QualityObservation(
+        Kmers.DNAKmer{k}(s[i:(i + k - 1)]), UInt8.(fill(Q, k)))
+
+    # Emission sum of `hidden` against `observed` under the kernel's recurrence,
+    # and the number of columns whose per-base charge differs from `observed`'s own.
+    function path_emissions(graph, config, observed, hidden)
         n = length(observed) - k + 1
-        first = Mycelia._call_viterbi_state_emission_logp(graph, cfg, qobs(observed, 1),
-            Kmers.DNAKmer{k}(hidden[1:k]), :DNA, :singlestrand; count_length_penalty = false)
+        seed_emission = Mycelia._call_viterbi_state_emission_logp(graph, config,
+            quality_observation(observed, 1), Kmers.DNAKmer{k}(hidden[1:k]),
+            :DNA, :singlestrand; count_length_penalty = false)
         rest = 0.0
         charged = 0
         for i in 2:n
-            e = Mycelia._call_viterbi_new_base_emission_logp(graph, cfg, qobs(observed, i),
-                Kmers.DNAKmer{k}(hidden[i:i+k-1]), :DNA, :singlestrand)
+            e = Mycelia._call_viterbi_new_base_emission_logp(graph, config,
+                quality_observation(observed, i),
+                Kmers.DNAKmer{k}(hidden[i:(i + k - 1)]), :DNA, :singlestrand)
             rest += e
-            e_own = Mycelia._call_viterbi_new_base_emission_logp(graph, cfg, qobs(observed, i),
-                Kmers.DNAKmer{k}(observed[i:i+k-1]), :DNA, :singlestrand)
+            e_own = Mycelia._call_viterbi_new_base_emission_logp(graph, config,
+                quality_observation(observed, i),
+                Kmers.DNAKmer{k}(observed[i:(i + k - 1)]), :DNA, :singlestrand)
             e != e_own && (charged += 1)
         end
-        return first + rest, charged
+        return seed_emission + rest, charged
     end
-    o = mutate(truth, :sub)
-    test = FASTX.FASTQ.Record("test", o, qs(length(o)))
-    graph = R.build_qualmer_graph(vcat(reads, [test]), k; mode = :singlestrand)
-    cfg = Mycelia.ViterbiCorrectionConfig(error_rate = profile.base_error_rate, indel_moves = true)
-    own, _ = path_emissions(graph, cfg, o, o)
-    tru, n_charged = path_emissions(graph, cfg, o, truth)
-    gap = own - tru
-    n = length(o) - k + 1
-    old_own = sum(Mycelia._call_viterbi_state_emission_logp(graph, cfg, qobs(o, i),
-        Kmers.DNAKmer{k}(o[i:i+k-1]), :DNA, :singlestrand; count_length_penalty = false) for i in 1:n)
-    old_tru = sum(Mycelia._call_viterbi_state_emission_logp(graph, cfg, qobs(o, i),
-        Kmers.DNAKmer{k}(truth[i:i+k-1]), :DNA, :singlestrand; count_length_penalty = false) for i in 1:n)
-    old_gap = old_own - old_tru
+
+    observed = mutate(truth, :sub)
+    test_record = FASTX.FASTQ.Record("test", observed, quality_string(length(observed)))
+    graph = Mycelia.Rhizomorph.build_qualmer_graph(
+        vcat(reads, [test_record]), k; mode = :singlestrand)
+    config = Mycelia.ViterbiCorrectionConfig(error_rate = profile.base_error_rate)
+    # The decoder's per-base gate is on for this graph's label type with the
+    # default emission.
+    Test.@test Mycelia._viterbi_uses_per_base_emission(
+        Mycelia._viterbi_graph_label_type(graph), config)
+    own_emission, _ = path_emissions(graph, config, observed, observed)
+    truth_emission, n_charged = path_emissions(graph, config, observed, truth)
+    # Whole-k-mer emission would charge the substitution in every overlapping
+    # k-mer (about k columns); per-base charges it in exactly one.
     Test.@test n_charged == 1
-    Test.@test isapprox(gap, single_mismatch; atol = 0.05)
-    Test.@test abs(old_gap) > 10 * abs(single_mismatch)
-    Test.@test abs(gap) < abs(old_gap) / 5
-    for kind in (:sub, :ins, :del)
-        obs = mutate(truth, kind)
-        rec = FASTX.FASTQ.Record("t_$(kind)", obs, qs(length(obs)))
-        g = R.build_qualmer_graph(vcat(reads, [rec]), k; mode = :singlestrand)
-        vr = Mycelia.try_viterbi_path_improvement(rec, g, k; graph_mode = :singlestrand, indel_params = ip)
-        Test.@test vr !== nothing
-        got = FASTX.sequence(String, vr[1])
-        Test.@test got == truth
+    Test.@test isapprox(own_emission - truth_emission, single_mismatch; atol = 0.05)
+
+    cases = [(mode, kind, false) for mode in (:singlestrand, :canonical)
+             for kind in (:sub, :ins, :del)]
+    append!(cases, [(:canonical, kind, true) for kind in (:sub, :ins, :del)])
+    for (mode, kind, flipped) in cases
+        Test.@testset "$(mode) $(kind)$(flipped ? " reverse-complemented" : "")" begin
+            edited = mutate(truth, kind)
+            read_string = flipped ? reverse_complement(edited) : edited
+            expected = flipped ? reverse_complement(truth) : truth
+            record = FASTX.FASTQ.Record(
+                "t_$(mode)_$(kind)", read_string, quality_string(length(read_string)))
+            decode_graph = Mycelia.Rhizomorph.build_qualmer_graph(
+                vcat(reads, [record]), k; mode = mode)
+            result = Mycelia.try_viterbi_path_improvement(
+                record, decode_graph, k; graph_mode = mode, indel_params = indel_params)
+            Test.@test result !== nothing
+            if result !== nothing
+                Test.@test FASTX.sequence(String, first(result)) == expected
+            end
+        end
     end
 end
