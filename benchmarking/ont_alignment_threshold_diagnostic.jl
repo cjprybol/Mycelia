@@ -312,8 +312,17 @@ end
 """
     assert_reference_matches_organism(organism, reference; organisms = ORGANISMS)
 
-Fail loudly if `reference`'s accession (the FASTA basename without extension)
-is not the accession recorded for `organism` in `organisms`.
+Fail loudly unless `reference` is the genome recorded for `organism` in
+`organisms`. Three checks, all fail-closed:
+
+  * the FASTA basename (without extension) is the organism's accession;
+  * the first token of the first FASTA header, version suffix removed, is that
+    accession;
+  * the summed sequence length equals the recorded genome size exactly.
+
+`build_references` builds each path from the organism's own accession, so for
+that caller the filename check cannot fire; the header and length checks are
+the ones that catch a file holding the wrong genome.
 
 A wrong-reference rescore returns well-formed all-missing QUAST metrics. This
 script's own INTERPRETATION block reads "genome fraction stays near zero even
@@ -366,15 +375,45 @@ function assert_reference_matches_organism(organism, reference; organisms = ORGA
     # The path is built from the accession, so the filename check above cannot
     # see a file whose contents are a different genome (td-19c7).
     record = _reference_fasta_header_and_length(reference_s)
-    if !occursin(expected, record.header)
+    header_tokens = split(record.header[2:end])
+    header_accession = isempty(header_tokens) ? "" :
+                       first(split(first(header_tokens), '.'))
+    if header_accession != expected
         error("reference $(reference_s) FASTA header $(record.header) does not " *
-              "contain accession $(expected) for organism $(organism_s)")
+              "name accession $(expected) for organism $(organism_s)")
     end
+    # Exact equality is deliberate. The sweep accepts a download within 20% of
+    # the recorded size; a new NCBI version that passes there fails here, which
+    # is the safe direction for a guard whose failure mode is silent evidence.
     if record.length != expected_size
         error("reference $(reference_s) sequence length $(record.length) does not " *
               "match organism $(organism_s) size $(expected_size)")
     end
     return nothing
+end
+
+"""
+    build_references(sweep_dir; organisms = ORGANISMS) -> Dict{String, String}
+
+Map each organism to its reference FASTA under `sweep_dir/refs/<accession>.fna`,
+validating every file found with `assert_reference_matches_organism` before it
+is returned. Organisms with no file are left out; `rescorable_cells` then skips
+their cells.
+
+Validation happens here, once per reference and before the pre-flight, so a
+wrong genome stops the run before any QUAST time is spent. Validating inside
+the rescoring loop instead would let every earlier cell's QUAST runs complete
+and then discard them all at the first bad reference.
+"""
+function build_references(sweep_dir; organisms = ORGANISMS)
+    references = Dict{String, String}()
+    for (org, acc, _size) in organisms
+        path = joinpath(sweep_dir, "refs", "$(acc).fna")
+        isfile(path) || continue
+        assert_reference_matches_organism(org, path; organisms = organisms)
+        references[String(org)] = path
+    end
+    return references
 end
 
 """
@@ -423,11 +462,9 @@ if abspath(PROGRAM_FILE) == @__FILE__
     # reconstructions at all — i.e. as support for an assembler defect, the most
     # consequential hypothesis the sweep tests. A wrong-reference comparison
     # would have supplied that evidence while looking entirely normal.
-    references = Dict{String, String}()
-    for (org, acc, _size) in ORGANISMS
-        path = joinpath(SWEEP_DIR, "refs", "$(acc).fna")
-        isfile(path) && (references[org] = path)
-    end
+    # build_references also validates each file's contents (header accession,
+    # length) here, before the pre-flight and before any QUAST work.
+    references = build_references(SWEEP_DIR)
     isempty(references) &&
         error("no reference FASTA found under $(joinpath(SWEEP_DIR, "refs")). " *
               "Run the sweep first.")
@@ -483,7 +520,6 @@ if abspath(PROGRAM_FILE) == @__FILE__
         organism = cell["organism"]
         for min_identity in IDENTITIES
             outdir = joinpath(OUT_DIR, cell["cell_id"], "idy$(min_identity)")
-            assert_reference_matches_organism(organism, references[organism])
             result = rescore(contigs, references[organism], outdir, min_identity)
             metrics = result.metrics
             push!(rows,
