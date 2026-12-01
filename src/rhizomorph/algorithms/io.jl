@@ -146,10 +146,12 @@ function write_gfa_next(graph::MetaGraphsNext.MetaGraph, outfile::AbstractString
     return outfile
 end
 
-# Permission bits a new file gets from `open(path, "w")` under the current
-# umask. `mktemp`/`mkstemp` creates mode 0600, and `mv` keeps that mode.
-function _plain_open_write_mode()
-    probe = tempname()
+# Permission bits a new file in `parent` gets from `open(path, "w")` under the
+# current umask. `mktemp`/`mkstemp` creates mode 0600, and a rename keeps that
+# mode. The probe is created in `parent` itself, so default ACLs and the
+# target filesystem's mode semantics apply as they would to a direct write.
+function _plain_open_write_mode(parent::AbstractString)
+    probe = tempname(parent; cleanup = false)
     local mode
     try
         io = open(probe, "w")
@@ -232,6 +234,27 @@ arise on non-repetitive sequence.
   labels are not 2-bit nucleotide k-mers (`Kmers.DNAKmer` or `Kmers.RNAKmer`).
 - `ErrorException` if an edge has no valid `(k-1)` overlap in any orientation,
   which indicates the graph is not a k-mer adjacency graph.
+- `SystemError` if the directory containing `outfile` is not writable, raised
+  before any work is done. This applies even when `outfile` itself exists and
+  is writable, because the output is first written to a temporary file in that
+  directory.
+
+# Output file replacement
+The GFA is written to a temporary file in the directory of `outfile` and then
+renamed over `outfile` with `Base.Filesystem.rename`. On POSIX filesystems this
+is `rename(2)`, which replaces an existing `outfile` atomically: readers see
+either the old file or the complete new one. A write that throws (including
+an `InterruptException`) leaves any existing `outfile` untouched and removes
+the temporary file. A process killed outright (for example `SIGKILL` or a
+scheduler walltime kill) also leaves `outfile` untouched, but can leave a
+`jl_*` temporary file in its directory. If the rename itself fails, Julia falls
+back to a copy, which refuses to overwrite an existing `outfile`.
+
+Replacing an existing `outfile` creates a new file rather than rewriting the
+old one in place. The new file has the mode a fresh `open(outfile, "w")` would
+give under the current umask; the old file's mode, owner, group and hard links
+are not carried over. If `outfile` is a symlink, the link itself is replaced by
+a regular file and its target is left unchanged.
 
 # Example
 ```julia
@@ -255,7 +278,7 @@ function write_gfa_canonical(graph::MetaGraphsNext.MetaGraph, outfile::AbstractS
 
     parent = dirname(outfile)
     isempty(parent) && (parent = ".")
-    tmpfile, tmpio = mktemp(parent)
+    tmpfile, tmpio = mktemp(parent; cleanup = false)
     try
         io = tmpio
         println(io, "H\tVN:Z:1.0\tMY:Z:Mycelia-Rhizomorph")
@@ -309,11 +332,13 @@ function write_gfa_canonical(graph::MetaGraphsNext.MetaGraph, outfile::AbstractS
                 error("Edge $(u) -- $(v) has no valid $(overlap)-base overlap in any orientation")
         end
         close(tmpio)
-        chmod(tmpfile, _plain_open_write_mode())
-        mv(tmpfile, outfile; force=true)
+        chmod(tmpfile, _plain_open_write_mode(parent))
+        # `mv(...; force = true)` on Julia 1.10 deletes `outfile` before it
+        # renames, so it is not atomic; rename(2) replaces it in one step.
+        Base.Filesystem.rename(tmpfile, outfile)
     catch
         isopen(tmpio) && close(tmpio)
-        isfile(tmpfile) && rm(tmpfile; force=true)
+        isfile(tmpfile) && rm(tmpfile; force = true)
         rethrow()
     end
 

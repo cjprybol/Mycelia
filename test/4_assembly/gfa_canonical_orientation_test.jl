@@ -262,10 +262,28 @@ Test.@testset "write_gfa_canonical link orientation" begin
             Test.@test err isa ArgumentError
             Test.@test occursin("requires nucleotide k-mer labels",
                 sprint(showerror, err))
+
+            # Failed writes remove their temporary file (mktemp names it `jl_*`).
+            Test.@test isempty(filter(startswith("jl_"), readdir(dir)))
         end
     end
 
-    # mktemp/mkstemp creates the temp file at mode 0600, and mv keeps that
+    Test.@testset "successful write replaces an existing file" begin
+        mktempdir() do dir
+            gfa = joinpath(dir, "existing.gfa")
+            write(gfa, "SENTINEL\n")
+            Mycelia.Rhizomorph.write_gfa_canonical(canonical_graph("ACCCAGGTTGA", 5), gfa)
+            contents = read(gfa, String)
+            Test.@test !occursin("SENTINEL", contents)
+            Test.@test startswith(contents, "H\tVN:Z:1.0")
+            _, _, links = parse_gfa(gfa)
+            Test.@test !isempty(links)
+            # Neither the temporary output nor the mode probe is left behind.
+            Test.@test readdir(dir) == ["existing.gfa"]
+        end
+    end
+
+    # mktemp/mkstemp creates the temp file at mode 0600, and rename keeps that
     # mode. A plain open(path, "w") applies the process umask (usually 0644).
     Test.@testset "written GFA mode matches open(path, \"w\")" begin
         if Sys.iswindows()
