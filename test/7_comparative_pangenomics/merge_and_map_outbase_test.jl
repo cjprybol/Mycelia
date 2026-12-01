@@ -60,6 +60,8 @@ Test.@testset "merge_and_map docstring and required reference paths" begin
     doc = string(Base.Docs.doc(Mycelia.merge_and_map_single_end_samples))
     Test.@test occursin("outbase::Union{Nothing, AbstractString} = nothing", doc)
     Test.@test occursin("Touching an input file (mtime change) busts the cache", doc)
+    # The function returns a NamedTuple of the table and output paths, not a DataFrame.
+    Test.@test occursin(") -> NamedTuple", doc)
 
     # Omitted path kwargs must name the argument. `abspath("")` used to become
     # the working directory, so the error said `got <cwd>` and never named

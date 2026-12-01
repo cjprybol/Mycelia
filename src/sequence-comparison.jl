@@ -749,7 +749,7 @@ end
         mapping_type::AbstractString,
         outbase::Union{Nothing, AbstractString} = nothing,
         outformats::Vector{<:AbstractString} = [".tsv.gz", ".jld2"]
-    ) -> DataFrames.DataFrame
+    ) -> NamedTuple
 
 Merge and map single-end sequencing samples, then output results in one or more formats.
 
@@ -775,7 +775,16 @@ This function merges provided FASTQ files and assigns unique UUIDs to reads, map
 - `".jld2"`: JLD2 file containing results.
 
 # Returns
-- The joined results as a `DataFrames.DataFrame`.
+A `NamedTuple` with fields:
+- `results_table`: the joined read-mapping results (`DataFrames.DataFrame`).
+- `joint_fastq_file`: path of the merged FASTQ (`outbase * ".fq.gz"`).
+- `fastq_id_mapping_table`: path of the read-ID to UUID map
+  (`outbase * ".uuid-map.tsv.gz"`).
+- `bam_file`: path of the minimap2 alignment.
+- `tsv_file`: path of the results TSV (`outbase * ".tsv.gz"`), or `nothing`
+  when `".tsv.gz"` is not in `outformats`.
+- `jld2_file`: path of the results JLD2 (`outbase * ".jld2"`), or `nothing`
+  when `".jld2"` is not in `outformats`.
 """
 function merge_and_map_single_end_samples(;
         fasta_reference::AbstractString,
