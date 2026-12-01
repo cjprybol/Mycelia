@@ -172,7 +172,7 @@ plot_quality_distribution(quality_scores)
 
 | Application | K-mer Size | Matrix Type | Use Case |
 |-------------|------------|-------------|----------|
-| Error Correction | 15-21 | Dense | Remove sequencing errors |
+| Error Correction | 15-21 | Sparse | Remove sequencing errors |
 | Assembly | 25-31 | Sparse | Genome assembly |
 | Repeat Detection | 31-51 | Sparse | Identify repetitive elements |
 | Contamination | 21-31 | Sparse | Detect foreign DNA |
@@ -183,9 +183,9 @@ plot_quality_distribution(quality_scores)
 # Count k-mers
 count_kmers("reads.fastq", k=21)
 
-# Dense vs sparse counting
-fasta_list_to_dense_kmer_counts(files, k=21)
-fasta_list_to_sparse_kmer_counts(files, k=21)
+# Dense vs sparse counting (dense accepts k <= 11 for :DNA/:RNA, k <= 5 for :AA)
+fasta_list_to_dense_kmer_counts(fasta_list=files, k=9, alphabet=:DNA)
+fasta_list_to_sparse_kmer_counts(fasta_list=files, k=21, alphabet=:DNA)
 
 # K-mer spectrum analysis
 kmer_frequency_spectrum(kmer_counts)
