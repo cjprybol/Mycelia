@@ -3588,7 +3588,10 @@ end
 
 Default assembler wrappers used by `_run_olc_tool`. Tests pass a stub
 NamedTuple via the `wrappers` keyword so conda and subprocess never run
-(td-yguy). Keys must stay in lockstep with `_olc_taxonomy()`'s wired tools.
+(td-yguy). Keys must stay in lockstep with `_olc_taxonomy()`'s wired tools;
+the "production default wrappers stay in lockstep" test in
+`hybrid_olc_config_test.jl` pins the key set, each value's arity and its
+`Mycelia.run_*` target.
 """
 function _default_olc_tool_wrappers()
     return (
@@ -3629,7 +3632,7 @@ stubs so this adapter can be exercised without conda or a real assembler.
 """
 function _run_olc_tool(tool::Symbol, corrected_fastq::AbstractString,
         outdir::AbstractString, config::AssemblyConfig;
-        wrappers = _default_olc_tool_wrappers())::String
+        wrappers::NamedTuple = _default_olc_tool_wrappers())::String
     fastq = String(corrected_fastq)
     out = String(outdir)
     if tool == :megahit
