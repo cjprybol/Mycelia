@@ -77,7 +77,9 @@ mkdir -p "${OUTDIR}" || { echo "ERROR: cannot create D5_OUTDIR=${OUTDIR}" >&2; e
 OUTDIR="$(realpath "${OUTDIR}")" || { echo "ERROR: cannot resolve D5_OUTDIR" >&2; exit 1; }
 [[ -n "${OUTDIR}" ]] || { echo "ERROR: D5_OUTDIR resolved to an empty path" >&2; exit 1; }
 # Four Julia threads on every site, as in the toy run (array 61473595), so the
-# grid is one configuration whatever --cpus-per-task a site's wrapper requests.
+# thread count is one configuration across sites. The CPU allocation is not:
+# a wrapper requesting fewer than 4 CPUs (LRC requests 2) oversubscribes, which
+# can change wall_seconds, so compare wall times only within one allocation.
 export JULIA_NUM_THREADS=4
 # The depot holds the packages and the conda environments the tools come from,
 # so the grid uses the site's depot, never one inherited from the submit shell:

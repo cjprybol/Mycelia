@@ -18,20 +18,28 @@
 # Lawrencium's directives, its julia, and its depot. Phases, the toy gate,
 # D5_FULL and the two-array Phase A are as described in run_d5_grid_nersc.sbatch.
 #
-# Why these directives (cluster facts read with sinfo / scontrol / sacctmgr on
-# 2026-11-19; timings from the LRC toy runs of 2026-11-19):
+# Why these directives (cluster facts from 2026-11-19; timings from the LRC toy
+# runs started 2026-11-19 and the 2-CPU toy of 2026-11-23):
 #   lr8 (QOS lr8_normal, 72 h; 128 cores, 773 GB nodes) ran the toy's Lambda
-#   10x and 100x cells at 0.95-1.18x Perlmutter's wall time; lr7 ran them at
-#   1.07-1.42x. lr6 is whole-node only, with 95 GB on most nodes, under the
-#   memory a T4 100x :iterative cell needs.
-#   2 CPUs: on LRC the toy's :iterative cells kept 1.20-1.30 cores busy (sacct
-#   TotalCPU / Elapsed, 4 cells on lr7 and lr8), so the earlier 12-CPU default
-#   was about 10x oversized. Its basis, ~9.7 busy cores per task on Perlmutter,
-#   did not describe this work. d5_grid_task.sh still pins 4 Julia threads.
-#   --mem=200G is the un-sized envelope. Measured peaks differ by stratum (T4
-#   100x read sets reached 123.8 GiB and 153 GB), so submit each memory class
-#   as its own array slice with its own --mem, and lower the envelope from the
-#   cgroup memory.peak logged at exit. KillWait is 30 s, as on Perlmutter.
+#   ONT 10x and 100x :iterative cells at 0.95-1.18x Perlmutter's wall time;
+#   lr7 ran them at 1.07-1.42x. lr6 is whole-node only, with 95 GB on most
+#   nodes, under the memory a T4 100x :iterative cell needs.
+#   72 h is the QOS limit, not a measured fit: T4 100x :iterative cells ran
+#   past 48 h on Perlmutter without finishing, so whether they fit 72 h is
+#   unknown.
+#   2 CPUs: on LRC the toy's :iterative cells kept 1.17-1.30 cores busy (sacct
+#   TotalCPU / Elapsed), and the lr8 toy at 2 CPUs (28087251) was not slower
+#   on them. The earlier 12-CPU default rested on ~9.7 busy cores per task on
+#   Perlmutter, which did not describe this work. Read-set tasks (simulation,
+#   minimap2, QUAST, the :none cells) have not been timed at 2 CPUs. The 4
+#   Julia threads pinned in d5_grid_task.sh share the 2 CPUs.
+#   --mem=200G is the un-sized envelope. Peaks differ by stratum: Lambda
+#   :iterative cells ~18 GB at 10x and ~60 GiB at 100x; T4 100x read sets
+#   123.8 GiB (sacct MaxRSS) and 153 GB (runner peak, unfinished task); T4 100x
+#   :iterative cells 164-182 GiB MaxRSS before timing out. Submit each memory
+#   class as its own array slice with its own --mem, and lower the envelope
+#   from the cgroup memory.peak logged at exit. KillWait is 30 s, as on
+#   Perlmutter.
 # /global/scratch is Lustre, so the temp root is node-local /tmp (D5_TMPDIR
 # overrides); the runner checks the corrector's rename there before any cell.
 #
@@ -76,9 +84,9 @@
 #       --dependency=afterany:<read_set_job_id> run_d5_grid_lrc.sbatch
 #   Full Phase A, only after the user approves the launch (D5_FULL=1 and the
 #   array override together, as on Perlmutter). This single-array form gives
-#   every task the 200G envelope, which may not cover every T4 100x task (the
-#   153 GB read-set peak was from an unfinished task); split by memory class as
-#   described above:
+#   every task the 200G envelope and the read sets 6 h, which may not cover T4
+#   100x tasks (above: a 90%/100x read set hit a 4 h limit after one cell);
+#   split by memory class as described above:
 #     D5_FULL=1 D5_OUTDIR=/global/scratch/users/$USER/d5_grid \
 #       sbatch --parsable --array=0-95%16 --time=06:00:00 run_d5_grid_lrc.sbatch
 #     D5_FULL=1 D5_PHASE=A-cells D5_OUTDIR=/global/scratch/users/$USER/d5_grid \
