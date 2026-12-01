@@ -1,11 +1,11 @@
 #!/bin/bash
 #SBATCH --job-name=d5_grid
 #SBATCH --account=pc_mfnanofabio
-#SBATCH --partition=lr7
-#SBATCH --qos=lr_normal
+#SBATCH --partition=lr8
+#SBATCH --qos=lr8_normal
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
-#SBATCH --cpus-per-task=12
+#SBATCH --cpus-per-task=2
 #SBATCH --mem=200G
 #SBATCH --time=72:00:00
 #SBATCH --array=0-2
@@ -18,21 +18,28 @@
 # Lawrencium's directives, its julia, and its depot. Phases, the toy gate,
 # D5_FULL and the two-array Phase A are as described in run_d5_grid_nersc.sbatch.
 #
-# Why these directives (cluster facts read with sinfo / scontrol / sacctmgr on
-# 2026-11-19):
-#   lr7 shares nodes (OverSubscribe=FORCE:1; 56 cores, 257-503 GB). lr6 is
-#   whole-node only, with 95 GB on most nodes: under the ~113 GB peak RSS
-#   projected (not measured) for a T4 100x :iterative cell, from a linear fit
-#   of the toy's two :iterative peak_rss_bytes points (35 GB at 0.49 Mb of
-#   reads, 55.9 GB at 4.89 Mb) to T4 100x's 16.9 Mb.
-#   lr_normal allows 72 h, above the ~41 h projected (not measured) for the
-#   slowest cell, T4 90-95%/100x :iterative, from the toy run.
-#   12 CPUs for 4 Julia threads (pinned in d5_grid_task.sh): the toy's tasks
-#   averaged ~9.7 busy cores each (sacct TotalCPU / Elapsed), with GC, QUAST
-#   (2 threads) and minimap2 beside the Julia threads, on Perlmutter nodes that
-#   were not CPU-limited. Fewer CPUs would throttle and stretch the 41 h.
-#   --mem=200G is the un-sized envelope; lower it per stratum from the cgroup
-#   memory.peak logged at exit. KillWait is 30 s, as on Perlmutter.
+# Why these directives (cluster facts from 2026-11-19; timings from the LRC toy
+# runs started 2026-11-19 and the 2-CPU toy submitted 2026-11-20):
+#   lr8 (QOS lr8_normal, 72 h; 128 cores, 773 GB nodes) ran the toy's Lambda
+#   ONT 10x and 100x :iterative cells at 0.95-1.18x Perlmutter's wall time;
+#   lr7 ran them at 1.07-1.42x. lr6 is whole-node only, with 95 GB on most
+#   nodes, under the memory a T4 100x :iterative cell needs.
+#   72 h is the QOS limit, not a measured fit: T4 100x :iterative cells hit
+#   Perlmutter's 48 h limit without finishing, so whether they fit 72 h is
+#   unknown.
+#   2 CPUs: on LRC the toy's :iterative cells kept 1.17-1.30 cores busy (sacct
+#   TotalCPU / Elapsed), and the lr8 toy at 2 CPUs (28087251) was not slower
+#   on them. The earlier 12-CPU default rested on ~9.7 busy cores per task on
+#   Perlmutter, which did not describe this work. Read-set tasks (simulation,
+#   minimap2, QUAST, the :none cells) have not been timed at 2 CPUs. The 4
+#   Julia threads pinned in d5_grid_task.sh share the 2 CPUs.
+#   --mem=200G is the un-sized envelope. Peaks differ by stratum: Lambda
+#   :iterative cells ~18 GB at 10x and ~60 GiB at 100x; T4 100x read sets
+#   123.8 GiB (sacct MaxRSS) and 153 GB (runner peak, unfinished task); T4 100x
+#   :iterative cells 164-182 GiB MaxRSS before timing out. Submit each memory
+#   class as its own array slice with its own --mem, and lower the envelope
+#   from the cgroup memory.peak logged at exit. KillWait is 30 s, as on
+#   Perlmutter.
 # /global/scratch is Lustre, so the temp root is node-local /tmp (D5_TMPDIR
 # overrides); the runner checks the corrector's rename there before any cell.
 #
@@ -76,8 +83,10 @@
 #       sbatch --array=0-3 --time=24:00:00 \
 #       --dependency=afterany:<read_set_job_id> run_d5_grid_lrc.sbatch
 #   Full Phase A, only after the user approves the launch (D5_FULL=1 and the
-#   array override together, as on Perlmutter). Read-set task time and memory
-#   are unmeasured above Lambda 100x; keep the 200G envelope until measured:
+#   array override together, as on Perlmutter). This single-array form gives
+#   every task the 200G envelope and the read sets 6 h. T4 100x tasks need
+#   more: one :none cell of the T4 90%/100x read set took 10,951 s, so that
+#   read set will not fit 6 h. Split by memory class as described above:
 #     D5_FULL=1 D5_OUTDIR=/global/scratch/users/$USER/d5_grid \
 #       sbatch --parsable --array=0-95%16 --time=06:00:00 run_d5_grid_lrc.sbatch
 #     D5_FULL=1 D5_PHASE=A-cells D5_OUTDIR=/global/scratch/users/$USER/d5_grid \
