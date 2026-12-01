@@ -212,6 +212,9 @@ function get_vertex_joint_quality(vertex_data, dataset_id::String)
     # first vector and indexing the rest at `pos` either throws BoundsError
     # (shorter) or silently truncates (longer), depending on Dict iteration
     # order. Positional aggregation is only defined for equal lengths.
+    # Defensive: `build_qualmer_graph` always stores length-k vectors, so this
+    # is unreachable from the assembly entry points. It guards hand-built or
+    # externally supplied evidence.
     lengths = unique(length(v) for v in quality_vectors)
     if length(lengths) != 1
         throw(ArgumentError("get_vertex_joint_quality requires equal observation " *

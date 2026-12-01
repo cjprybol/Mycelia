@@ -16,8 +16,8 @@ import BioSequences
 import Kmers
 import MetaGraphsNext
 import Logging
+import StableRNGs
 
-const R = Mycelia.Rhizomorph
 const REPO_ROOT = normpath(joinpath(@__DIR__, "..", ".."))
 
 const HIGH_REF = "ATCGGCTAATGCCGATTGCACGTACGTTAGCTAGGCATG"  # 39 bp, no k=7 repeats
@@ -61,82 +61,158 @@ function run_capturing_warnings(f)
 end
 
 Test.@testset "traversal_min_quality guards (td-zhua)" begin
-    Test.@testset "prune counts actual deletions" begin
+    Test.@testset "prune counts actual deletions and evidence mass" begin
         reads = singleton_fastq(HIGH_REF, 'I')  # Q40
-        graph = R.build_qualmer_graph(R._prepare_fastq_observations(reads), 7;
-            mode = :singlestrand)
+        graph = Mycelia.Rhizomorph.build_qualmer_graph(
+            Mycelia.Rhizomorph._prepare_fastq_observations(reads),
+            7;
+            mode = :singlestrand,
+        )
         before = length(collect(MetaGraphsNext.labels(graph)))
         Test.@test before > 0
-        pruned, n = R._prune_qualmer_graph_by_quality(graph, 50.0)  # all joint Q40 < 50
+        pruned, n, mass_before, mass_pruned =
+            Mycelia.Rhizomorph._prune_qualmer_graph_by_quality(graph, 50.0)  # all joint Q40 < 50
         after = length(collect(MetaGraphsNext.labels(pruned)))
         Test.@test n == before - after
         Test.@test after == 0
         Test.@test n == before
+        # One read per k-mer window, so mass is one evidence entry per window.
+        Test.@test mass_before == length(reads)
+        Test.@test mass_pruned == mass_before
     end
 
     Test.@testset "in-range floor that empties a non-empty graph errors" begin
         reads = singleton_fastq(HIGH_REF, 'I')
-        cfg = R.AssemblyConfig(;
+        cfg = Mycelia.Rhizomorph.AssemblyConfig(;
             k = 7,
             use_quality_scores = true,
-            graph_mode = R.SingleStrand,
+            graph_mode = Mycelia.Rhizomorph.SingleStrand,
             traversal_weighting = :quality,
             traversal_min_quality = 200.0,
         )
         result, warnings, err = run_capturing_warnings() do
-            R.assemble_genome(reads, cfg)
+            Mycelia.Rhizomorph.assemble_genome(reads, cfg)
         end
-        Test.@test err !== nothing
+        Test.@test err isa ArgumentError
         Test.@test result === nothing
         msg = sprint(showerror, err)
-        Test.@test occursin("traversal_min_quality", msg)
+        Test.@test occursin("traversal_min_quality=", msg)
         Test.@test occursin("non-empty", msg)
+        # The message names the remedy.
+        Test.@test occursin("traversal_weighting=:evidence", msg)
     end
 
-    Test.@testset "pruning a large fraction warns and records vertices_before" begin
-        # Q40 k-mers (joint 40) plus a longer stretch of Q2 k-mers (joint 2) so
-        # a floor of 20 prunes a majority but not all.
-        reads = vcat(singleton_fastq(HIGH_REF, 'I'; prefix = "h"),
-                     singleton_fastq(LOW_REF, '#'; prefix = "l"))  # '#' is Phred+33 Q2
-        cfg = R.AssemblyConfig(;
+    Test.@testset "pruning most of the evidence mass warns" begin
+        # Q40 k-mers (joint 40) plus a longer stretch of Q2 k-mers (joint 2 per
+        # observation) so a floor of 20 prunes a majority of the observation mass
+        # but not all of it. Python model of this fixture (not the Julia path):
+        # 55 of 89 evidence entries pruned (0.62), 35 of 68 vertices.
+        reads = vcat(
+            singleton_fastq(HIGH_REF, 'I'; prefix = "h"),
+            singleton_fastq(LOW_REF, '#'; prefix = "l"),
+        )  # '#' is Phred+33 Q2
+        cfg = Mycelia.Rhizomorph.AssemblyConfig(;
             k = 7,
             use_quality_scores = true,
-            graph_mode = R.SingleStrand,
+            graph_mode = Mycelia.Rhizomorph.SingleStrand,
             traversal_weighting = :quality,
             traversal_min_quality = 20.0,
         )
         result, warnings, err = run_capturing_warnings() do
-            R.assemble_genome(reads, cfg)
+            Mycelia.Rhizomorph.assemble_genome(reads, cfg)
         end
         Test.@test err === nothing
-        Test.@test result !== nothing
         # Singleton k-mer reads have no transitions, so contigs may be empty;
         # the guard is that a partial prune must not error and must warn.
         Test.@test result !== nothing
-        Test.@test any(occursin("pruned", w) for w in warnings)
+        Test.@test any(occursin("traversal_min_quality=", w) for w in warnings)
         stats = result === nothing ? Dict{String,Any}() : result.assembly_stats
         Test.@test haskey(stats, "traversal_quality_vertices_before")
+        Test.@test haskey(stats, "traversal_quality_mass_before")
+        Test.@test haskey(stats, "traversal_quality_mass_pruned")
         if haskey(stats, "traversal_quality_vertices_before") &&
            haskey(stats, "traversal_quality_pruned_vertices")
             Test.@test stats["traversal_quality_vertices_before"] >
                        stats["traversal_quality_pruned_vertices"]
             Test.@test stats["traversal_quality_pruned_vertices"] > 0
-            frac = stats["traversal_quality_pruned_vertices"] /
-                   stats["traversal_quality_vertices_before"]
-            Test.@test frac >= 0.5
+        end
+        if haskey(stats, "traversal_quality_mass_before") &&
+           haskey(stats, "traversal_quality_mass_pruned")
+            Test.@test stats["traversal_quality_mass_before"] >
+                       stats["traversal_quality_mass_pruned"]
+            Test.@test stats["traversal_quality_mass_pruned"] /
+                       stats["traversal_quality_mass_before"] >= 0.5
+        end
+    end
+
+    Test.@testset "ordinary :quality run on the oracle fixture does not warn" begin
+        # Same construction as test/4_assembly/qualmer_quality_channel_test.jl:
+        # 600 bp genome, k=11, 120 bp reads at 12x, 2% substitutions; errors Q2,
+        # clean bases Q40; default floor 60. The floor prunes most VERTICES here
+        # (error k-mers are many, each seen about once; ~70% in a Python model)
+        # but little evidence MASS (~20%), so the warning must stay silent.
+        rng = StableRNGs.StableRNG(4219)
+        bases_pool =
+            [BioSequences.DNA_A, BioSequences.DNA_C, BioSequences.DNA_G, BioSequences.DNA_T]
+        genome = BioSequences.LongDNA{4}(rand(rng, bases_pool, 600))
+        k = 11
+        read_length = 120
+        coverage = 12
+        oracle_records = FASTX.FASTQ.Record[]
+        for i in 1:((length(genome) * coverage) ÷ read_length)
+            start = rand(rng, 1:(length(genome) - read_length + 1))
+            bases = collect(genome[start:(start + read_length - 1)])
+            quals = fill(UInt8(0x28), read_length)
+            for position in 1:read_length
+                if rand(rng) < 0.02
+                    bases[position] = rand(rng, filter(!=(bases[position]), bases_pool))
+                    quals[position] = 0x02
+                end
+            end
+            push!(
+                oracle_records,
+                FASTX.FASTQ.Record("read_$(i)", BioSequences.LongDNA{4}(bases), quals),
+            )
+        end
+        result, warnings, err = run_capturing_warnings() do
+            Mycelia.Rhizomorph.assemble_genome(
+                oracle_records;
+                k = k,
+                verbose = false,
+                traversal_weighting = :quality,
+            )
+        end
+        Test.@test err === nothing
+        Test.@test result !== nothing
+        Test.@test !any(occursin("traversal_min_quality=", w) for w in warnings)
+        stats = result === nothing ? Dict{String,Any}() : result.assembly_stats
+        if haskey(stats, "traversal_quality_mass_before") &&
+           haskey(stats, "traversal_quality_mass_pruned")
+            Test.@test stats["traversal_quality_mass_pruned"] > 0
+            Test.@test stats["traversal_quality_mass_pruned"] /
+                       stats["traversal_quality_mass_before"] < 0.5
+        else
+            Test.@test false
+        end
+        # The vertex share is what a vertex-count warning would have used; pin
+        # that the fixture really is the case that motivated weighting by mass.
+        if haskey(stats, "traversal_quality_vertices_before") &&
+           haskey(stats, "traversal_quality_pruned_vertices")
+            Test.@test stats["traversal_quality_pruned_vertices"] /
+                       stats["traversal_quality_vertices_before"] >= 0.5
         end
     end
 
     Test.@testset "get_vertex_joint_quality rejects unequal observation lengths" begin
         kmer = Kmers.DNAKmer{3}("ATG")
-        vertex = R.QualmerVertexData(kmer)
-        long = R.QualityEvidenceEntry(1, R.Forward, UInt8[63, 63, 63])  # Q30 + 33
-        short = R.QualityEvidenceEntry(1, R.Forward, UInt8[63, 63])     # length 2
+        vertex = Mycelia.Rhizomorph.QualmerVertexData(kmer)
+        long = Mycelia.Rhizomorph.QualityEvidenceEntry(1, Mycelia.Rhizomorph.Forward, UInt8[63, 63, 63])  # Q30 + 33
+        short = Mycelia.Rhizomorph.QualityEvidenceEntry(1, Mycelia.Rhizomorph.Forward, UInt8[63, 63])     # length 2
         vertex.evidence["test"] = Dict(
             "read_a" => Set([long]),
             "read_b" => Set([short]),
         )
-        err = Test.@test_throws ArgumentError R.get_vertex_joint_quality(vertex, "test")
+        err = Test.@test_throws ArgumentError Mycelia.Rhizomorph.get_vertex_joint_quality(vertex, "test")
         Test.@test occursin("length", sprint(showerror, err.value))
     end
 
