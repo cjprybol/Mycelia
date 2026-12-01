@@ -179,6 +179,10 @@ end
 # recreates the existing k-mer GTACGTA, which makes the decode outcome hard to
 # reason about.) The error base is Q5 in both the graph read and the decoded read.
 Test.@testset "AbstractString overloads forward calibrated_gap_threshold" begin
+    # :singlestrand, not :canonical: canonical-mode decoding currently returns
+    # wrong and run-to-run-unstable reads (observed in CI on this fixture: a
+    # degenerate AG-repeat decode, and no correction), which would make these
+    # preconditions flaky for reasons unrelated to the forward under test.
     k = 7
     clean_seq = "GATTGCAGCGCGAAGACTCCAGGGGTGAGC"
     err_pos = 15
@@ -189,7 +193,7 @@ Test.@testset "AbstractString overloads forward calibrated_gap_threshold" begin
     qual = gate_low_quality_at(length(err_seq), err_pos)
     push!(reads, FASTX.FASTQ.Record("err1", err_seq, qual))
     graph = Mycelia.Rhizomorph.build_qualmer_graph(reads, k;
-        dataset_id = "str-gate", mode = :canonical, memory_profile = :full)
+        dataset_id = "str-gate", mode = :singlestrand, memory_profile = :full)
     # The string overloads wrap their input as a record with this identifier.
     err_record = FASTX.FASTQ.Record("input_sequence", err_seq, qual)
 
@@ -197,7 +201,7 @@ Test.@testset "AbstractString overloads forward calibrated_gap_threshold" begin
     record_path(thresh) = begin
         improved,
         improvement = Mycelia.find_optimal_sequence_path(err_record, graph, k;
-            graph_mode = :canonical, calibrated_gap_threshold = thresh)
+            graph_mode = :singlestrand, calibrated_gap_threshold = thresh)
         (FASTX.sequence(String, improved), improvement)
     end
     record_path_off = record_path(nothing)
@@ -205,13 +209,13 @@ Test.@testset "AbstractString overloads forward calibrated_gap_threshold" begin
     Test.@test record_path_off[1] != err_seq                    # OFF corrected the read
     Test.@test record_path_strict[1] != record_path_off[1]      # precondition: gate bites
     string_path_strict = Mycelia.find_optimal_sequence_path(err_seq, qual, graph, k;
-        graph_mode = :canonical, calibrated_gap_threshold = GATE_STRICT_GAP_THRESHOLD)
+        graph_mode = :singlestrand, calibrated_gap_threshold = GATE_STRICT_GAP_THRESHOLD)
     Test.@test string_path_strict == record_path_strict
 
     # --- try_viterbi_path_improvement ------------------------------------------
     record_viterbi(thresh) = begin
         result = Mycelia.try_viterbi_path_improvement(err_record, graph, k;
-            graph_mode = :canonical, calibrated_gap_threshold = thresh)
+            graph_mode = :singlestrand, calibrated_gap_threshold = thresh)
         result === nothing ? nothing : (FASTX.sequence(String, result[1]), result[2])
     end
     record_viterbi_off = record_viterbi(nothing)
@@ -220,21 +224,21 @@ Test.@testset "AbstractString overloads forward calibrated_gap_threshold" begin
     Test.@test record_viterbi_strict !== nothing
     Test.@test record_viterbi_strict[1] != record_viterbi_off[1]   # precondition
     string_viterbi_strict = Mycelia.try_viterbi_path_improvement(err_seq, qual, graph, k;
-        graph_mode = :canonical, calibrated_gap_threshold = GATE_STRICT_GAP_THRESHOLD)
+        graph_mode = :singlestrand, calibrated_gap_threshold = GATE_STRICT_GAP_THRESHOLD)
     Test.@test string_viterbi_strict == record_viterbi_strict
 
     # OFF and the permissive limit stay byte-identical through the string API too.
     off_seq,
     _ = Mycelia.find_optimal_sequence_path(err_seq, qual, graph, k;
-        graph_mode = :canonical, calibrated_gap_threshold = nothing)
+        graph_mode = :singlestrand, calibrated_gap_threshold = nothing)
     perm_seq,
     _ = Mycelia.find_optimal_sequence_path(err_seq, qual, graph, k;
-        graph_mode = :canonical, calibrated_gap_threshold = -Inf)
+        graph_mode = :singlestrand, calibrated_gap_threshold = -Inf)
     Test.@test off_seq == perm_seq
 
     off_v = Mycelia.try_viterbi_path_improvement(err_seq, qual, graph, k;
-        graph_mode = :canonical, calibrated_gap_threshold = nothing)
+        graph_mode = :singlestrand, calibrated_gap_threshold = nothing)
     perm_v = Mycelia.try_viterbi_path_improvement(err_seq, qual, graph, k;
-        graph_mode = :canonical, calibrated_gap_threshold = -Inf)
+        graph_mode = :singlestrand, calibrated_gap_threshold = -Inf)
     Test.@test off_v == perm_v
 end
