@@ -9,9 +9,9 @@
 # The size_ratio column is total_length/ref_size*100. It can exceed 100%
 # for a fragmented or over-assembled result (it is not QUAST aligned
 # genome fraction). The most contiguous k is chosen by n50/n_contigs, not
-# by accuracy and not by argmax of size_ratio. Committed CSVs still use
-# the old genome_fraction header; see
-# benchmarking/results/real_genome_benchmark_SIZE_RATIO_CAVEAT.md.
+# by accuracy and not by argmax of size_ratio. CSVs committed before this
+# change still use the old genome_fraction header; see
+# benchmarking/results/size_ratio_caveat_real_genome_benchmark.md.
 
 import Pkg
 if isinteractive()
@@ -41,16 +41,16 @@ end
 
 # Genome registry: (name, accession, size_bp, tier, molecule_type)
 GENOMES = [
-    # Tier 1: Viroids
-    #("PSTVd", "NC_002030", 359, 1, "RNA"),
-    #("CCCVd", "NC_003540", 246, 1, "RNA"),
-    #("HSVd", "NC_001351", 297, 1, "RNA"),
-    # Tier 2: Bacteriophages
-    #("PhiX174", "NC_001422", 5386, 2, "DNA"),
-    #("Lambda", "NC_001416", 48502, 2, "DNA"),
+# Tier 1: Viroids
+#("PSTVd", "NC_002030", 359, 1, "RNA"),
+#("CCCVd", "NC_003540", 246, 1, "RNA"),
+#("HSVd", "NC_001351", 297, 1, "RNA"),
+# Tier 2: Bacteriophages
+#("PhiX174", "NC_001422", 5386, 2, "DNA"),
+#("Lambda", "NC_001416", 48502, 2, "DNA"),
     ("T4", "NC_000866", 168903, 1, "DNA"),
-    # Tier 3: RNA viruses
-    #("SARS-CoV-2", "NC_045512", 29903, 3, "RNA")
+# Tier 3: RNA viruses
+#("SARS-CoV-2", "NC_045512", 29903, 3, "RNA")
 ]
 
 K_VALUES = [31, 37, 41, 45, 51, 57, 63]
@@ -99,7 +99,8 @@ println("Successfully downloaded: $(length(genome_refs))/$(length(selected_genom
 
 # === Phase 2: Rhizomorph assembly ===
 
-function run_rhizomorph_assembly(name::AbstractString, ref_path::AbstractString, k::Integer, workdir::AbstractString)
+function run_rhizomorph_assembly(
+        name::AbstractString, ref_path::AbstractString, k::Integer, workdir::AbstractString)
     # Load reference as reads (self-assembly: can we reconstruct from the sequence itself?)
     records = open(FASTX.FASTA.Reader, ref_path) do reader
         collect(reader)
@@ -201,22 +202,10 @@ end
 
 println("\nAssembly results: $(DataFrames.nrow(assembly_results)) runs completed")
 
-
-"Assembly size ratio in percent: total_length/ref_size*100. Can exceed 100%."
-function assembly_size_ratio(total_length::Integer, ref_size::Integer)::Float64
-    ref_size <= 0 ? 0.0 : round(Float64(total_length) / Float64(ref_size) * 100; digits = 1)
-end
-
-"Contiguity score n50/n_contigs. Higher is more contiguous, not more accurate. Zero or negative contig counts score as 0."
-function most_contiguous_score(n50::Integer, n_contigs::Integer)::Float64
-    n_contigs <= 0 ? 0.0 : Float64(n50) / Float64(n_contigs)
-end
-
-"Row with the most contiguous k (highest n50/n_contigs), not the most accurate k."
-function most_contiguous_k_row(subset::DataFrames.AbstractDataFrame)
-    scores = [most_contiguous_score(row.n50, row.n_contigs) for row in eachrow(subset)]
-    return subset[argmax(scores), :]
-end
+#
+# assembly_size_ratio, most_contiguous_score, most_contiguous_k_row: shared with
+# real_genome_benchmark.jl and unit-tested in t4_ksweep_size_ratio_test.jl.
+include(joinpath(@__DIR__, "ksweep_selection.jl"))
 
 # === Phase 3: Quality assessment ===
 
