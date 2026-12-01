@@ -214,8 +214,14 @@ Test.@testset "Batched array-frontier Viterbi corrector PoC (td-qoo3)" begin
         )
         Test.@test Mycelia._resolve_viterbi_strand_mode(canon, :DNA, :auto) ==
                    :canonical
-        canon_oracle = Mycelia.batched_equivalence_oracle(canon, [reverse])
-        Test.@test canon_oracle.passes
-        Test.@test canon_oracle.batched.diagnostics[:strand_mode] == :canonical
+        # `:canonical` is rejected, not decoded: the scalar canonical decode is
+        # known to return wrong reads, so batched-vs-scalar parity would only
+        # reproduce them. Both `:auto` on the undirected graph and an explicit
+        # request must throw.
+        Test.@test_throws ArgumentError Mycelia.batched_correct_observations(
+            canon, [reverse])
+        Test.@test_throws ArgumentError Mycelia.batched_correct_observations(
+            canon, [reverse];
+            config = Mycelia.ViterbiCorrectionConfig(strand_mode = :canonical))
     end
 end

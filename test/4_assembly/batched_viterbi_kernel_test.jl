@@ -185,6 +185,15 @@ Test.@testset "Batched Viterbi corrector GPU kernel — Phase B (td-qoo3)" begin
             graph, [reverse]; config=explicit, backend=cpu_backend)
         Test.@test explicit_oracle.passes
         Test.@test explicit_oracle.kernel.diagnostics[:strand_mode] == :doublestrand
+
+        # `:canonical` is rejected by the kernel too (same reason as the CPU PoC).
+        canon = Mycelia.Rhizomorph.build_kmer_graph(
+            records, 3; dataset_id = "kernel_poc_auto_canon", mode = :canonical
+        )
+        Test.@test Mycelia._resolve_viterbi_strand_mode(canon, :DNA, :auto) ==
+                   :canonical
+        Test.@test_throws ArgumentError Mycelia.kernel_batched_correct_observations(
+            canon, [reverse]; backend = cpu_backend)
     end
 
     Test.@testset "benchmark harness runs (CPU backend; GPU if available)" begin
