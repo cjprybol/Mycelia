@@ -1,9 +1,17 @@
-# Real Genome Benchmark — Rhizomorph on real viral/viroid sequences
-# Compares Rhizomorph assembly against reference genomes using QUAST metrics
+# T4 k-sweep — Rhizomorph k-mer size sweep on real viral sequences
+# (`benchmarking/t4_ksweep.jl`).
 #
-# Usage: julia --project=. benchmarking/real_genome_benchmark.jl [--tier N]
+# Usage: julia --project=. benchmarking/t4_ksweep.jl [--tier N]
 #
-# Tiers: 1=viroids only (fast), 2=+phages, 3=+RNA viruses (full)
+# --tier N selects genomes whose registry tier is <= N. The committed
+# registry currently lists T4 as tier 1; other entries are commented out.
+#
+# The size_ratio column is total_length/ref_size*100. It can exceed 100%
+# for a fragmented or over-assembled result (it is not QUAST aligned
+# genome fraction). The most contiguous k is chosen by n50/n_contigs, not
+# by accuracy and not by argmax of size_ratio. CSVs committed before this
+# change still use the old genome_fraction header; see
+# benchmarking/results/size_ratio_caveat_real_genome_benchmark.md.
 
 import Pkg
 if isinteractive()
@@ -33,16 +41,16 @@ end
 
 # Genome registry: (name, accession, size_bp, tier, molecule_type)
 GENOMES = [
-    # Tier 1: Viroids
-    #("PSTVd", "NC_002030", 359, 1, "RNA"),
-    #("CCCVd", "NC_003540", 246, 1, "RNA"),
-    #("HSVd", "NC_001351", 297, 1, "RNA"),
-    # Tier 2: Bacteriophages
-    #("PhiX174", "NC_001422", 5386, 2, "DNA"),
-    #("Lambda", "NC_001416", 48502, 2, "DNA"),
+# Tier 1: Viroids
+#("PSTVd", "NC_002030", 359, 1, "RNA"),
+#("CCCVd", "NC_003540", 246, 1, "RNA"),
+#("HSVd", "NC_001351", 297, 1, "RNA"),
+# Tier 2: Bacteriophages
+#("PhiX174", "NC_001422", 5386, 2, "DNA"),
+#("Lambda", "NC_001416", 48502, 2, "DNA"),
     ("T4", "NC_000866", 168903, 1, "DNA"),
-    # Tier 3: RNA viruses
-    #("SARS-CoV-2", "NC_045512", 29903, 3, "RNA")
+# Tier 3: RNA viruses
+#("SARS-CoV-2", "NC_045512", 29903, 3, "RNA")
 ]
 
 K_VALUES = [31, 37, 41, 45, 51, 57, 63]
@@ -62,7 +70,7 @@ println("Working directory: $benchmark_dir")
 
 # === Phase 1: Download reference genomes ===
 
-function download_reference(name, accession, workdir)
+function download_reference(name::AbstractString, accession::AbstractString, workdir::AbstractString)
     println("  Downloading $name ($accession)...")
     genome_dir = joinpath(workdir, name)
     mkpath(genome_dir)
@@ -91,7 +99,8 @@ println("Successfully downloaded: $(length(genome_refs))/$(length(selected_genom
 
 # === Phase 2: Rhizomorph assembly ===
 
-function run_rhizomorph_assembly(name, ref_path, k, workdir)
+function run_rhizomorph_assembly(
+        name::AbstractString, ref_path::AbstractString, k::Integer, workdir::AbstractString)
     # Load reference as reads (self-assembly: can we reconstruct from the sequence itself?)
     records = open(FASTX.FASTA.Reader, ref_path) do reader
         collect(reader)
@@ -193,12 +202,17 @@ end
 
 println("\nAssembly results: $(DataFrames.nrow(assembly_results)) runs completed")
 
+#
+# assembly_size_ratio, most_contiguous_score, most_contiguous_k_row: shared with
+# real_genome_benchmark.jl and unit-tested in t4_ksweep_size_ratio_test.jl.
+include(joinpath(@__DIR__, "ksweep_selection.jl"))
+
 # === Phase 3: Quality assessment ===
 
 println("\n--- Phase 3: Quality assessment ---")
 
 # Add quality columns
-assembly_results[!, :genome_fraction] = fill(0.0, DataFrames.nrow(assembly_results))
+assembly_results[!, :size_ratio] = fill(0.0, DataFrames.nrow(assembly_results))
 assembly_results[!, :largest_contig] = fill(0, DataFrames.nrow(assembly_results))
 assembly_results[!, :n50] = fill(0, DataFrames.nrow(assembly_results))
 assembly_results[!, :gc_content] = fill(0.0, DataFrames.nrow(assembly_results))
@@ -213,9 +227,9 @@ for row_idx in 1:DataFrames.nrow(assembly_results)
             assembly_results[row_idx, :largest_contig] = metrics.largest_contig
             assembly_results[row_idx, :n50] = metrics.n50
             assembly_results[row_idx, :gc_content] = round(metrics.gc_content; digits = 3)
-            # Genome fraction: total assembled / reference size
-            assembly_results[row_idx, :genome_fraction] = round(
-                assembly_results[row_idx, :total_length] / ref_size * 100; digits = 1)
+            # Size ratio (not QUAST genome fraction): total assembled / reference size.
+            assembly_results[row_idx, :size_ratio] = assembly_size_ratio(
+                assembly_results[row_idx, :total_length], ref_size)
         catch e
             @warn "Metrics failed for row $row_idx" exception = e
         end
@@ -228,7 +242,7 @@ println("\n--- Results Summary ---")
 
 # Select display columns
 display_cols = [:genome, :ref_size, :k, :n_contigs, :total_length,
-    :largest_contig, :n50, :gc_content, :genome_fraction, :runtime_s]
+    :largest_contig, :n50, :gc_content, :size_ratio, :runtime_s]
 summary_df = assembly_results[:, display_cols]
 println(summary_df)
 
@@ -238,14 +252,14 @@ csv_path = joinpath(results_dir, "real_genome_benchmark_$(timestamp).csv")
 CSV.write(csv_path, summary_df)
 println("\nResults saved to: $csv_path")
 
-# Best k per genome
-println("\n--- Best k per genome (by genome fraction) ---")
+# Most contiguous k per genome (n50/n_contigs, not accuracy and not argmax of the size ratio).
+println("\n--- Most contiguous k per genome (by n50/n_contigs) ---")
 for gname in unique(assembly_results.genome)
     subset = filter(r -> r.genome == gname, assembly_results)
     if DataFrames.nrow(subset) > 0
-        best_idx = argmax(subset.genome_fraction)
-        best = subset[best_idx, :]
-        println("  $gname: k=$(best.k) -> $(best.n_contigs) contigs, $(best.genome_fraction)% coverage, $(best.runtime_s)s")
+        best = most_contiguous_k_row(subset)
+        println("  $gname: most contiguous k=$(best.k) -> $(best.n_contigs) contigs, n50=$(best.n50), " *
+                "size_ratio=$(best.size_ratio)%, $(best.runtime_s)s")
     end
 end
 
