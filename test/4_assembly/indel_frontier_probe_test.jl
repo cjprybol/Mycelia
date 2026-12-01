@@ -394,6 +394,33 @@ Test.@testset "Frontier successor topology is indexed once" begin
     Test.@test resolved_edges[] == Graphs.ne(graph.graph)
 end
 
+Test.@testset "Both-strand frontier topology matches weighted decode (td-tg05)" begin
+    # Every edge of this reverse-complement-symmetric doublestrand graph carries
+    # evidence on both strands. The probe must offer exactly the successors the
+    # weighted decode graph offers, on both strands, so it never admits a cell
+    # the decoder cannot reach.
+    symmetric_record = FASTX.FASTQ.Record("symmetric", "ACGTACGTA", repeat("I", 9))
+    raw = Mycelia.Rhizomorph.build_qualmer_graph(
+        [symmetric_record], 5; mode = :doublestrand)
+    raw_index = Mycelia._indel_frontier_successor_index(raw)
+    weighted_index = Mycelia._indel_frontier_successor_index(
+        Mycelia.Rhizomorph.weighted_graph_from_rhizomorph(raw))
+    for vertex in MetaGraphsNext.labels(raw)
+        for strand in (Mycelia.Rhizomorph.Forward, Mycelia.Rhizomorph.Reverse)
+            cell = Mycelia._IndelFrontierCell(vertex, strand, :M, 0, 0)
+            raw_successors = Mycelia._indel_frontier_successors(
+                raw_index, cell, typemax(Int))
+            weighted_successors = Mycelia._indel_frontier_successors(
+                weighted_index, cell, typemax(Int))
+            Test.@test Set(raw_successors.successors) ==
+                       Set(weighted_successors.successors)
+        end
+        Test.@test Mycelia._indel_frontier_start_strands(
+            raw_index, vertex, :doublestrand, Mycelia.Rhizomorph.Forward) ==
+                   [Mycelia.Rhizomorph.Forward]
+    end
+end
+
 Test.@testset "Undirected frontier topology matches weighted decode" begin
     graph = MetaGraphsNext.MetaGraph(
         Graphs.Graph();
@@ -2258,4 +2285,273 @@ Test.@testset "Weighted memory limit after a partial raw frontier" begin
     Test.@test decision.cleaned_work_summary ==
                Mycelia._indel_frontier_work_summary(Int[])
     indel_assert_cause_matches_admission(decision, work_limit)
+end
+
+Test.@testset "Live heap alone proves an indel memory fit" begin
+    # Pure rule: variants * live <= limit, without overflow.
+    Test.@test Mycelia._indel_live_heap_proves_fit(2, 10, 20)
+    Test.@test !Mycelia._indel_live_heap_proves_fit(2, 10, 19)
+    Test.@test Mycelia._indel_live_heap_proves_fit(4, 5, 20)
+    Test.@test !Mycelia._indel_live_heap_proves_fit(4, 6, 20)
+    Test.@test Mycelia._indel_live_heap_proves_fit(1, 20, 20)
+    Test.@test !Mycelia._indel_live_heap_proves_fit(2, typemax(Int), typemax(Int))
+    Test.@test Mycelia._indel_live_heap_proves_fit(4, fld(typemax(Int), 4), typemax(Int))
+    Test.@test !Mycelia._indel_live_heap_proves_fit(2, 10, 0)
+    Test.@test !Mycelia._indel_live_heap_proves_fit(0, 10, 20)
+    Test.@test !Mycelia._indel_live_heap_proves_fit(1, 0, 0)
+    Test.@test !Mycelia._indel_live_heap_proves_fit(2, -1, 20)
+
+    k = 7
+    sequence = first(indel_classifier_de_bruijn_sequence(k), 80)
+    read = indel_classifier_fastq("live_heap_fit", sequence)
+    graph = Mycelia.Rhizomorph.build_qualmer_graph(
+        FASTX.FASTQ.Record[read], k; mode = :singlestrand)
+    graph_bytes = Mycelia._indel_graph_memory_bytes(graph)
+    Base.GC.gc()
+    live_bytes = Int(Base.gc_live_bytes())
+
+    # Sanity check of the assumption on a small qualmer graph; it does not
+    # stress the assumption on large graphs.
+    Test.@test graph_bytes <= live_bytes
+
+    # Under a roomy limit the shortcut decides and the graph is never measured:
+    # a measurement that throws must not be reached. Compile the call first and
+    # leave 1 GiB of slack, so allocation between the reading and the call
+    # cannot push the live heap past the shortcut.
+    measure_must_not_run = _ -> error("graph measured despite the live-heap shortcut")
+    Mycelia._indel_graph_variants_fit_memory(
+        graph, 2, typemax(Int); measure_graph_bytes = measure_must_not_run)
+    Base.GC.gc()
+    live_bytes = Int(Base.gc_live_bytes())
+    for variants in (2, 4)
+        roomy_limit = variants * live_bytes + (1 << 30)
+        Test.@test Mycelia._indel_live_heap_proves_fit(
+            variants, live_bytes, roomy_limit)
+        Test.@test Mycelia._indel_graph_variants_fit_memory(
+            graph, variants, roomy_limit; measure_graph_bytes = measure_must_not_run)
+        # The measured rule would also admit here.
+        Test.@test Mycelia._indel_additional_graph_bytes(graph_bytes, variants) <=
+                   roomy_limit - live_bytes
+    end
+
+    # Below the shortcut the graph is measured exactly once, and the measured
+    # rule refuses a limit one byte under the requirement at the test's own
+    # live-heap reading.
+    Base.GC.gc()
+    live_bytes = Int(Base.gc_live_bytes())
+    tight_limit = live_bytes + graph_bytes - 1
+    measurements = Ref(0)
+    counting_measure = function (g)
+        measurements[] += 1
+        return Mycelia._indel_graph_memory_bytes(g)
+    end
+    Test.@test !Mycelia._indel_live_heap_proves_fit(2, live_bytes, tight_limit)
+    Test.@test !Mycelia._indel_graph_variants_fit_memory(
+        graph, 2, tight_limit; measure_graph_bytes = counting_measure)
+    Test.@test measurements[] == 1
+
+    # With the shortcut off, the measured rule admits when the measured graph
+    # fits beside the live heap: a one-byte graph under a limit of 1.5x the live
+    # heap. The margin on both sides absorbs a collection or allocation between
+    # the reading and the call; the warm-up call compiles the stub's method
+    # before the reading.
+    one_byte_measure = function (g)
+        measurements[] += 1
+        return 1
+    end
+    Mycelia._indel_graph_variants_fit_memory(
+        graph, 2, tight_limit; measure_graph_bytes = one_byte_measure)
+    Base.GC.gc()
+    live_bytes = Int(Base.gc_live_bytes())
+    admit_limit = live_bytes + fld(live_bytes, 2)
+    measurements[] = 0
+    Test.@test !Mycelia._indel_live_heap_proves_fit(2, live_bytes, admit_limit)
+    Test.@test Mycelia._indel_graph_variants_fit_memory(
+        graph, 2, admit_limit; measure_graph_bytes = one_byte_measure)
+    Test.@test measurements[] == 1
+end
+
+Test.@testset "Buffered frontier successors match the allocating form" begin
+    degree = 50
+    graph = indel_frontier_high_degree_graph(degree)
+    successor_index = Mycelia._indel_frontier_successor_index(graph)
+    cell = Mycelia._IndelFrontierCell(
+        "root", Mycelia.Rhizomorph.Forward, :M, 0, 0)
+    reference = Mycelia._indel_frontier_successors(
+        successor_index, cell, typemax(Int))
+    # Order pinned independently of the code under test: the fixture adds
+    # target_1 ... target_degree in that order, and the index keeps it.
+    Test.@test reference.successors ==
+               [("target_$index", Mycelia.Rhizomorph.Forward) for index in 1:degree]
+
+    # A buffer still holding an earlier expansion is emptied and refilled with
+    # the same successors, in the same order, as a fresh allocation.
+    buffer = copy(reference.successors)
+    push!(buffer, first(reference.successors))
+    for limit in (0, 1, 3, degree - 1, degree, degree + 1, typemax(Int))
+        overflowed = Mycelia._indel_frontier_successors!(
+            buffer, successor_index, cell, limit)
+        Test.@test overflowed == (limit < degree)
+        Test.@test buffer == reference.successors[1:min(limit, degree)]
+    end
+
+    # A directed graph indexes every vertex, so a target has an empty entry.
+    leaf = Mycelia._IndelFrontierCell(
+        "target_1", Mycelia.Rhizomorph.Forward, :M, 0, 0)
+    Test.@test haskey(successor_index.outgoing, "target_1")
+    buffer = copy(reference.successors)
+    Test.@test !Mycelia._indel_frontier_successors!(
+        buffer, successor_index, leaf, typemax(Int))
+    Test.@test isempty(buffer)
+
+    # No strand-compatible pair: the filter skips every edge, at any limit.
+    reverse_cell = Mycelia._IndelFrontierCell(
+        "root", Mycelia.Rhizomorph.Reverse, :M, 0, 0)
+    for limit in (0, 1, typemax(Int))
+        buffer = copy(reference.successors)
+        Test.@test !Mycelia._indel_frontier_successors!(
+            buffer, successor_index, reverse_cell, limit)
+        Test.@test isempty(buffer)
+    end
+
+    buffer = copy(reference.successors)
+    indel_frontier_test_throws_message(
+        () -> Mycelia._indel_frontier_successors!(
+            buffer, successor_index, cell, -1),
+        ArgumentError,
+        "maximum_successors must be non-negative",
+    )
+    Test.@test buffer == reference.successors
+end
+
+Test.@testset "Buffered frontier successors on a mixed-strand vertex" begin
+    graph = MetaGraphsNext.MetaGraph(
+        Graphs.DiGraph();
+        label_type = String,
+        vertex_data_type = Any,
+        edge_data_type = Mycelia.Rhizomorph.StrandWeightedEdgeData,
+        weight_function = Mycelia.Rhizomorph.edge_data_weight,
+        default_weight = 0.0,
+    )
+    for label in ("root", "forward_target", "reverse_target")
+        graph[label] = nothing
+    end
+    graph["root", "forward_target"] = Mycelia.Rhizomorph.StrandWeightedEdgeData(
+        1.0, Mycelia.Rhizomorph.Forward, Mycelia.Rhizomorph.Forward)
+    graph["root", "reverse_target"] = Mycelia.Rhizomorph.StrandWeightedEdgeData(
+        1.0, Mycelia.Rhizomorph.Reverse, Mycelia.Rhizomorph.Reverse)
+    successor_index = Mycelia._indel_frontier_successor_index(graph)
+    cell = Mycelia._IndelFrontierCell(
+        "root", Mycelia.Rhizomorph.Forward, :M, 0, 0)
+    # One compatible successor at a limit of one: the incompatible edge after it
+    # is skipped by the strand filter and does not count as overflow.
+    buffer = Tuple{String, Mycelia.Rhizomorph.StrandOrientation}[]
+    Test.@test !Mycelia._indel_frontier_successors!(
+        buffer, successor_index, cell, 1)
+    Test.@test buffer == [("forward_target", Mycelia.Rhizomorph.Forward)]
+    Test.@test Mycelia._indel_frontier_successors!(
+        buffer, successor_index, cell, 0)
+    Test.@test isempty(buffer)
+end
+
+Test.@testset "Buffered frontier successors on an unindexed vertex" begin
+    graph = MetaGraphsNext.MetaGraph(
+        Graphs.Graph();
+        label_type = String,
+        vertex_data_type = Any,
+        edge_data_type = Mycelia.Rhizomorph.StrandWeightedEdgeData,
+        weight_function = Mycelia.Rhizomorph.edge_data_weight,
+        default_weight = 0.0,
+    )
+    graph["left"] = nothing
+    graph["right"] = nothing
+    graph["left", "right"] = Mycelia.Rhizomorph.StrandWeightedEdgeData(
+        1.0,
+        Mycelia.Rhizomorph.Forward,
+        Mycelia.Rhizomorph.Reverse,
+    )
+    stored_source, stored_target = only(MetaGraphsNext.edge_labels(graph))
+    successor_index = Mycelia._indel_frontier_successor_index(graph)
+    # An undirected graph indexes only stored sources, so the target is a miss.
+    Test.@test !haskey(successor_index.outgoing, stored_target)
+
+    stale = [(stored_source, Mycelia.Rhizomorph.Forward)]
+    for strand in (Mycelia.Rhizomorph.Forward, Mycelia.Rhizomorph.Reverse)
+        cell = Mycelia._IndelFrontierCell(stored_target, strand, :M, 0, 0)
+        buffer = copy(stale)
+        Test.@test !Mycelia._indel_frontier_successors!(
+            buffer, successor_index, cell, typemax(Int))
+        Test.@test isempty(buffer)
+    end
+
+    # Start strands on a miss fall back to the configured strand.
+    Test.@test Mycelia._indel_frontier_start_strands(
+        successor_index, stored_target, :canonical,
+        Mycelia.Rhizomorph.Forward) == [Mycelia.Rhizomorph.Forward]
+    Test.@test Mycelia._indel_frontier_start_strands(
+        successor_index, stored_target, :doublestrand,
+        Mycelia.Rhizomorph.Forward) ==
+               [Mycelia.Rhizomorph.Forward, Mycelia.Rhizomorph.Reverse]
+end
+
+Test.@testset "Indel frontier probe metrics on a branching graph match master" begin
+    # Values printed by this same probe at master f90d06fe, before the successor
+    # buffer was introduced, and reproduced unchanged after it. A layered graph
+    # with converging paths and a 10% error model with insertions and deletions
+    # exercises the M step and both deletion relaxations.
+    graph = MetaGraphsNext.MetaGraph(
+        Graphs.DiGraph();
+        label_type = String,
+        vertex_data_type = Any,
+        edge_data_type = Mycelia.Rhizomorph.StrandWeightedEdgeData,
+        weight_function = Mycelia.Rhizomorph.edge_data_weight,
+        default_weight = 0.0,
+    )
+    edges = [
+        ("root", "a1"), ("root", "a2"),
+        ("a1", "b1"), ("a1", "b2"), ("a2", "b2"), ("a2", "b3"),
+        ("b1", "c1"), ("b2", "c1"), ("b2", "c2"), ("b3", "c2"),
+        ("c1", "d1"), ("c2", "d1"),
+    ]
+    for (source, target) in edges
+        haskey(graph, source) || (graph[source] = nothing)
+        haskey(graph, target) || (graph[target] = nothing)
+        graph[source, target] = Mycelia.Rhizomorph.StrandWeightedEdgeData(
+            1.0, Mycelia.Rhizomorph.Forward, Mycelia.Rhizomorph.Forward)
+    end
+    config = Mycelia.ViterbiCorrectionConfig(
+        error_rate = 0.10,
+        strand_mode = :singlestrand,
+        indel_moves = true,
+        insertion_fraction = 0.30,
+        deletion_fraction = 0.30,
+        insertion_extend_probability = 0.10,
+        deletion_extend_probability = 0.10,
+        deletion_max_run = 3,
+        max_insertion_run = 3,
+        band_width = 4,
+        beam_width = typemax(Int),
+        target_vertex = nothing,
+    )
+    observation = ["root", "a1", "b2", "c1", "d1"]
+    # (work_limit, reason, frontier_area, edge_expansions, peak_frontier,
+    #  completed_columns, frontier_work)
+    expected = [
+        (typemax(Int), :complete, 131, 184, 42, 5, 315),
+        (10, :work_limit, 8, 10, 8, 1, 18),
+        (25, :work_limit, 8, 18, 8, 1, 26),
+        (40, :work_limit, 8, 33, 8, 1, 41),
+        (60, :work_limit, 27, 40, 19, 2, 67),
+    ]
+    for (work_limit, reason, area, expansions, peak, columns, work) in expected
+        metrics = Mycelia._probe_indel_frontier(
+            graph, observation, :TOKEN;
+            config = config, strand_mode = :singlestrand, work_limit = work_limit)
+        Test.@test metrics.reason == reason
+        Test.@test metrics.frontier_area == area
+        Test.@test metrics.edge_expansions == expansions
+        Test.@test metrics.peak_frontier == peak
+        Test.@test metrics.completed_columns == columns
+        Test.@test metrics.frontier_work == work
+    end
 end
