@@ -22,6 +22,20 @@ rec(id, seq) = FASTX.FASTQ.Record(id, seq, String(fill('I', length(seq))))
 seqs(reads) = [FASTX.sequence(String, r) for r in reads]
 mismatches(a, b) = count(x -> x[1] != x[2], zip(collect(a), collect(b)))
 
+# Q40 everywhere except Q5 ('&') at `low_pos`. A low-quality error base is what
+# makes the gate-engagement fixtures below DISCRIMINATING: (i) at the decode, the
+# per-base emission cost of the mismatch is ~1.9 nats at Q5 (vs ~10.3 at Q40),
+# well below the branch + spur transition penalty, so the ungated Viterbi path takes
+# the high-coverage clean branch and actually corrects the base; (ii) in the
+# graph, the Q5 base lowers the error k-mers' joint quality, so the corrected
+# read clears the likelihood-improvement acceptance gate. The error branch
+# survives in the frontier at that depth, so its Viterbi gap is finite and
+# every finite gap is below GATE_STRICT_GAP_THRESHOLD, which reverts the base.
+gate_low_quality_at(len, low_pos) = String([i == low_pos ? '&' : 'I' for i in 1:len])
+# Larger than any finite top-2 log-prob margin a read of these lengths can produce,
+# so every position the gate can see (finite gap) is reverted to the observed base.
+const GATE_STRICT_GAP_THRESHOLD = 1.0e6
+
 Test.@testset "calibrated gap gate: OFF byte-identity + ON reverts to observed" begin
     k = 7
     clean_seq = "ATGCGTACGTACGTTAGCCGATACAGGTCA"
@@ -69,7 +83,6 @@ Test.@testset "calibrated gap gate: OFF byte-identity + ON reverts to observed" 
     end
 end
 
-
 # td-ufsu item 1: the same OFF vs -Inf guarantee on the windowed path, which
 # applies the gate per sub-read. Residual risk is a sub-read coordinate-frame
 # bug; this smoke needs a >1024-observation read with hard windows that decode.
@@ -94,7 +107,7 @@ Test.@testset "windowed path: OFF byte-identity + gate engaged" begin
         off = div(readlen, 2) + 1
         seq = collect(ref[s:(s + readlen - 1)])
         seq[off] = first(filter(!=(seq[off]), bases))
-        er = rec("e$i", String(seq))
+        er = FASTX.FASTQ.Record("e$i", String(seq), gate_low_quality_at(readlen, off))
         push!(err_reads, er)
         push!(reads, er)
     end
@@ -112,7 +125,9 @@ Test.@testset "windowed path: OFF byte-identity + gate engaged" begin
 
     function run_at(thresh)
         diag = Mycelia.CorrectorDiagnostics()
-        record, _improved, decoded, _divergent = Mycelia.improve_read_likelihood_windowed_detail(
+        record, _improved,
+        decoded,
+        _divergent = Mycelia.improve_read_likelihood_windowed_detail(
             r, graph, k, hard;
             graph_mode = :canonical, calibrated_gap_threshold = thresh,
             diagnostics = diag)
@@ -121,7 +136,7 @@ Test.@testset "windowed path: OFF byte-identity + gate engaged" begin
 
     off = run_at(nothing)
     permissive = run_at(-Inf)
-    strict = run_at(100.0)
+    strict = run_at(GATE_STRICT_GAP_THRESHOLD)
 
     # Hard windows actually decoded (otherwise this is a passthrough, not a gate smoke).
     Test.@test off.decoded > 0
@@ -129,34 +144,94 @@ Test.@testset "windowed path: OFF byte-identity + gate engaged" begin
     Test.@test permissive.decoded == off.decoded
 
     # BYTE-IDENTITY: gate OFF === gate engaged-but-permissive.
-    Test.@test FASTX.sequence(String, off.record) == FASTX.sequence(String, permissive.record)
+    Test.@test FASTX.sequence(String, off.record) ==
+               FASTX.sequence(String, permissive.record)
 
     # Gate engaged and did not fall open: the contract (path + gaps) held.
     Test.@test permissive.diag.gate_skipped[] == 0
 
-    # Gating can only move a corrected base back toward the observed read.
+    # Gate ENGAGED (td-ufsu review): the threshold must actually reach the
+    # per-window decode. Every clean read starts at or before base 801 and is
+    # 1200 bp long, so all 20 cover the error locus; the clean branch outweighs
+    # the 3-read Q5 error branch and the ungated decode corrects it. Precondition:
+    # OFF changed the read. Then a strict threshold must produce a DIFFERENT and
+    # strictly closer-to-observed read. A window path that drops the threshold
+    # decodes ungated and returns OFF's read, failing the last two asserts.
     obs = FASTX.sequence(String, r)
-    Test.@test mismatches(FASTX.sequence(String, strict.record), obs) <=
-               mismatches(FASTX.sequence(String, off.record), obs)
+    off_seq = FASTX.sequence(String, off.record)
+    strict_seq = FASTX.sequence(String, strict.record)
+    Test.@test off_seq != obs
+    Test.@test strict_seq != off_seq
+    Test.@test mismatches(strict_seq, obs) < mismatches(off_seq, obs)
 end
 
 # td-ufsu item 3: AbstractString overloads must forward calibrated_gap_threshold
 # so the string API is not a silent completeness hole off the production path.
+#
+# Discriminating design (td-ufsu review). Comparing threshold=nothing against
+# -Inf cannot catch a dropped forward: those two are byte-identical by contract.
+# Instead: (1) precondition — on this fixture the RECORD API's output at a strict
+# threshold DIFFERS from its output at `nothing`; (2) the string overload at the
+# strict threshold EQUALS the record API at that threshold. An overload that
+# accepts the kwarg but does not forward it returns the `nothing` output, which
+# (1) proves is different, so (2) fails.
+#
+# Fixture: a 30-mer with no repeated 6- or 7-mer (canonical, RC included), so the
+# single substitution at base 15 creates exactly k=7 novel k-mers — a clean
+# bubble. (The first testset's sequence repeats CGTACGT, and its base-15 error
+# recreates the existing k-mer GTACGTA, which makes the decode outcome hard to
+# reason about.) The error base is Q5 in both the graph read and the decoded read.
 Test.@testset "AbstractString overloads forward calibrated_gap_threshold" begin
     k = 7
-    clean_seq = "ATGCGTACGTACGTTAGCCGATACAGGTCA"
+    clean_seq = "GATTGCAGCGCGAAGACTCCAGGGGTGAGC"
+    err_pos = 15
     reads = [rec("clean$i", clean_seq) for i in 1:10]
     err_seq = collect(clean_seq)
-    err_seq[15] = err_seq[15] == 'A' ? 'C' : 'A'
+    err_seq[err_pos] = err_seq[err_pos] == 'A' ? 'C' : 'A'
     err_seq = String(err_seq)
-    push!(reads, rec("err1", err_seq))
+    qual = gate_low_quality_at(length(err_seq), err_pos)
+    push!(reads, FASTX.FASTQ.Record("err1", err_seq, qual))
     graph = Mycelia.Rhizomorph.build_qualmer_graph(reads, k;
         dataset_id = "str-gate", mode = :canonical, memory_profile = :full)
-    qual = String(fill('I', length(err_seq)))
+    # The string overloads wrap their input as a record with this identifier.
+    err_record = FASTX.FASTQ.Record("input_sequence", err_seq, qual)
 
-    off_seq, _ = Mycelia.find_optimal_sequence_path(err_seq, qual, graph, k;
+    # --- find_optimal_sequence_path --------------------------------------------
+    record_path(thresh) = begin
+        improved,
+        improvement = Mycelia.find_optimal_sequence_path(err_record, graph, k;
+            graph_mode = :canonical, calibrated_gap_threshold = thresh)
+        (FASTX.sequence(String, improved), improvement)
+    end
+    record_path_off = record_path(nothing)
+    record_path_strict = record_path(GATE_STRICT_GAP_THRESHOLD)
+    Test.@test record_path_off[1] != err_seq                    # OFF corrected the read
+    Test.@test record_path_strict[1] != record_path_off[1]      # precondition: gate bites
+    string_path_strict = Mycelia.find_optimal_sequence_path(err_seq, qual, graph, k;
+        graph_mode = :canonical, calibrated_gap_threshold = GATE_STRICT_GAP_THRESHOLD)
+    Test.@test string_path_strict == record_path_strict
+
+    # --- try_viterbi_path_improvement ------------------------------------------
+    record_viterbi(thresh) = begin
+        result = Mycelia.try_viterbi_path_improvement(err_record, graph, k;
+            graph_mode = :canonical, calibrated_gap_threshold = thresh)
+        result === nothing ? nothing : (FASTX.sequence(String, result[1]), result[2])
+    end
+    record_viterbi_off = record_viterbi(nothing)
+    record_viterbi_strict = record_viterbi(GATE_STRICT_GAP_THRESHOLD)
+    Test.@test record_viterbi_off !== nothing
+    Test.@test record_viterbi_strict !== nothing
+    Test.@test record_viterbi_strict[1] != record_viterbi_off[1]   # precondition
+    string_viterbi_strict = Mycelia.try_viterbi_path_improvement(err_seq, qual, graph, k;
+        graph_mode = :canonical, calibrated_gap_threshold = GATE_STRICT_GAP_THRESHOLD)
+    Test.@test string_viterbi_strict == record_viterbi_strict
+
+    # OFF and the permissive limit stay byte-identical through the string API too.
+    off_seq,
+    _ = Mycelia.find_optimal_sequence_path(err_seq, qual, graph, k;
         graph_mode = :canonical, calibrated_gap_threshold = nothing)
-    perm_seq, _ = Mycelia.find_optimal_sequence_path(err_seq, qual, graph, k;
+    perm_seq,
+    _ = Mycelia.find_optimal_sequence_path(err_seq, qual, graph, k;
         graph_mode = :canonical, calibrated_gap_threshold = -Inf)
     Test.@test off_seq == perm_seq
 

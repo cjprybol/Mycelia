@@ -9,6 +9,8 @@
 # Run:
 #   julia --project=. test/4_assembly/gap_calibration_fitters_test.jl
 
+import Random
+import StableRNGs
 import Test
 
 include(joinpath(@__DIR__, "..", "..", "benchmarking", "calibration_metrics.jl"))
@@ -80,7 +82,8 @@ Test.@testset "gap calibration fitters (isotonic / logistic / binned)" begin
     # --- L2 regularization: slope is well-defined on separable data (td-ufsu) -
     # Without L2, gradient descent on a linearly separable problem lets |b|
     # grow with the iteration cap (measured: 1.16 at 200 iters, 2.11 at 2000).
-    # Regularization must keep the 200-iter and 2000-iter slopes close.
+    # Regularization must keep the 200-iter and 2000-iter slopes close. A
+    # pure-Python model of the default l2 = 3.0 gives 0.928 vs 1.003 (7.5%).
     sep_scores = vcat(fill(0.0, 50), fill(5.0, 50))
     sep_labels = vcat(fill(false, 50), fill(true, 50))
     b_short = fit_logistic_map(sep_scores, sep_labels; iters = 200).b
@@ -99,4 +102,36 @@ Test.@testset "gap calibration fitters (isotonic / logistic / binned)" begin
     imb_mean = sum(predict_logistic(imb_model, imb_scores)) / length(imb_scores)
     label_mean = n_minority / (n_majority + n_minority)
     Test.@test isapprox(imb_mean, label_mean; atol = 0.02)
+
+    # --- Known-slope recovery on NON-separable data (td-ufsu review) ---------
+    # The penalty sits on the summed loss, so on a large well-specified sample it
+    # must barely move the fit. A fixed-strength penalty on the averaged loss (the
+    # earlier form) shrank these slopes by 27-57%. Tolerances come from a
+    # pure-Python model of fit_logistic_map (not a Julia run) over 200 seeds of
+    # this distribution (n=3000, x ~ N(0,1), intercept -1). The Julia draws
+    # differ from the model's, so each tolerance covers the seed spread.
+    rng = StableRNGs.StableRNG(20261201)
+    n_ns = 3000
+    true_intercept = -1.0
+    for true_slope in (1.0, 2.0, 4.0)
+        ns_scores = Random.randn(rng, n_ns)
+        ns_labels = [Random.rand(rng) <
+                     1.0 / (1.0 + exp(-(true_intercept + true_slope * x)))
+                     for x in ns_scores]
+        # Default iterations: the penalized slope stays within 5% of the
+        # unpenalized one. Model worst case over 200 seeds: 0.84% / 1.42% /
+        # 2.01% shrinkage for true slopes 1 / 2 / 4.
+        penalized = fit_logistic_map(ns_scores, ns_labels)
+        unpenalized = fit_logistic_map(ns_scores, ns_labels; l2 = 0.0)
+        Test.@test isapprox(penalized.b, unpenalized.b; rtol = 0.05)
+    end
+    # Recovery of the TRUE parameters at convergence. Model over 200 seeds: slope
+    # sd 0.049, worst |b - 1| 0.13-0.15; intercept sd 0.043, worst |a + 1| 0.14.
+    # The 0.25 tolerances are about five standard deviations.
+    ns_scores = Random.randn(rng, n_ns)
+    ns_labels = [Random.rand(rng) < 1.0 / (1.0 + exp(-(true_intercept + 1.0 * x)))
+                 for x in ns_scores]
+    converged = fit_logistic_map(ns_scores, ns_labels; iters = 3000)
+    Test.@test isapprox(converged.b, 1.0; rtol = 0.25)
+    Test.@test isapprox(converged.a, true_intercept; atol = 0.25)
 end
