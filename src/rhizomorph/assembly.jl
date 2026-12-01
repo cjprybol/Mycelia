@@ -219,6 +219,12 @@ is by changing the vertex set they traverse.
 Operates on a deepcopy: the caller's graph (which may be the corrector's reused
 final-pass graph) must not be mutated. Vertices with no recoverable quality are KEPT,
 for the same reason as `_qualmer_vertex_score`: absent evidence is not bad evidence.
+
+Returns `(pruned_graph, n_deleted, quality_mass_before, quality_mass_pruned)`. The two
+mass terms are evidence-entry counts (`Rhizomorph.count_evidence`) summed over the
+vertices that HAVE recoverable quality — before pruning, and over the vertices pruned —
+so the caller can judge how much observation mass the floor removed, not just how many
+vertices. They are gathered in the same pass that reads each vertex's quality.
 """
 function _prune_qualmer_graph_by_quality(graph, min_quality::Float64)
     pruned = deepcopy(graph)
@@ -229,15 +235,27 @@ function _prune_qualmer_graph_by_quality(graph, min_quality::Float64)
     # deleted for scoring "below Q20". Here, no quality means no opinion, so keep it.
     labels = collect(MetaGraphsNext.labels(pruned))
     doomed = eltype(labels)[]
+    quality_mass_before = 0
+    quality_mass_pruned = 0
     for label in labels
-        confidence = _qualmer_joint_confidence(pruned[label])
+        vertex_data = pruned[label]
+        confidence = _qualmer_joint_confidence(vertex_data)
         confidence === nothing && continue
-        confidence < min_quality && push!(doomed, label)
+        mass = Rhizomorph.count_evidence(vertex_data)
+        quality_mass_before += mass
+        if confidence < min_quality
+            push!(doomed, label)
+            quality_mass_pruned += mass
+        end
     end
+    n_deleted = 0
     for label in doomed
-        haskey(pruned, label) && delete!(pruned, label)
+        if haskey(pruned, label)
+            delete!(pruned, label)
+            n_deleted += 1
+        end
     end
-    return pruned, length(doomed)
+    return pruned, n_deleted, quality_mass_before, quality_mass_pruned
 end
 
 function _qualmer_vertex_quality_scores(vertex_data)
@@ -309,6 +327,17 @@ function _determine_kmer_type(observations, k::Int)
         error("Unsupported sequence type for k-mer graph: $(typeof(biosequence))")
     end
 end
+
+# Closed sets AssemblyConfig accepts. The fail-loud guard reads these rather
+# than a second handwritten list (td-70kz).
+const _VALID_MEMORY_PROFILES = (
+    :full, :lightweight, :ultralight, :lightweight_quality, :ultralight_quality)
+const _VALID_QUALMER_MEMORY_PROFILES = (
+    :full, :lightweight_quality, :ultralight_quality)
+const _VALID_CORRECTORS = (:none, :iterative)
+const _VALID_STRATEGIES = (:scalable, :exhaustive)
+const _VALID_LAYOUTS = (:native, :olc)
+const _VALID_TRAVERSAL_WEIGHTINGS = (:evidence, :quality)
 
 """
 Enhanced assembly configuration structure with input validation.
@@ -446,17 +475,27 @@ struct AssemblyConfig
     # `:evidence`.
     #
     # This is on the JOINT (summed-across-observations) Phred scale of
-    # `planning-docs/rhizomorph-graph-ecosystem-plan.md:498-550`, which runs 0-255, NOT
-    # the 0-60 single-observation scale. Its documented confidence bands:
-    #   10-30    low        (a few low-quality observations)
-    #   30-60    moderate   (a typical SINGLE high-quality observation)
-    #   60-100   high       (multiple high-quality observations)
-    #   100-255  extreme    (many high-quality observations; essentially certain)
-    # The 60.0 default is therefore "require more than one high-quality observation" —
-    # the threshold at which compounding evidence starts to mean something. Set it
-    # explicitly for low-coverage data, where demanding multiple observations of every
-    # k-mer will prune real sequence.
+    # `planning-docs/rhizomorph-graph-ecosystem-plan.md`, which runs 0-255, NOT
+    # the 0-60 single-observation scale. The planning-doc confidence bands that
+    # once justified the 60.0 default ("60-100 high, 100-255 extreme /
+    # essentially certain") are withdrawn by
+    # `docs/design/2026-08-05-joint-quality-aggregation-adr.md`. The default
+    # itself is unchanged. Under real binned Illumina quality the floor is
+    # often just a coverage gate (n >= 2). Set it explicitly for low-coverage
+    # data, where demanding multiple observations of every k-mer will prune
+    # real sequence. An in-range floor that would empty a non-empty graph is
+    # an error. The pruned vertex and evidence-mass shares are reported in
+    # assembly_stats (traversal_quality_* keys); a partial prune does not warn.
     traversal_min_quality::Float64
+
+    # How the corrector route picks its RE-ASSEMBLY k (td-yddpr.5). Only consulted
+    # when corrector=:iterative. `:connectivity` (default) keeps today's behavior
+    # byte-for-byte: `config.k` is a CEILING and `select_reassembly_k` may lower it
+    # to keep the corrected-read graph connected. `:fixed` re-assembles at exactly
+    # the requested k, which a fixed-k benchmark comparator needs: under
+    # `:connectivity` a "k=31" cell can silently assemble at a smaller k, and the
+    # registered D5 comparator rungs would no longer be fixed.
+    reassembly_k_policy::Symbol
 
     # Constructor with validation
     function AssemblyConfig(;
@@ -488,7 +527,8 @@ struct AssemblyConfig
             olc_tool::Symbol = :auto,
             olc_options::NamedTuple = (;),
             traversal_weighting::Symbol = :evidence,
-            traversal_min_quality::Float64 = 60.0
+            traversal_min_quality::Float64 = 60.0,
+            reassembly_k_policy::Symbol = :connectivity
     )
         # Sentinel `nothing` defaults let us DETECT whether the caller set
         # strategy/skip_solid explicitly (FIX 4) so we can warn on the silent
@@ -526,6 +566,11 @@ struct AssemblyConfig
         # default.
         effective_qualmer_memory_profile = qualmer_memory_profile === nothing ?
                                            :full : qualmer_memory_profile
+        # Capture this before the k=31 default below. `:fixed` must see whether
+        # the caller passed k; checking `k === nothing` after the default is
+        # dead code (`AssemblyConfig(; reassembly_k_policy=:fixed)` would
+        # otherwise store k=31 and return).
+        k_explicit = k !== nothing
         # Validation: Must specify exactly one of k or min_overlap
         if k === nothing && min_overlap === nothing
             k = 31  # Default to k-mer mode with k=31
@@ -553,23 +598,19 @@ struct AssemblyConfig
         end
 
         # Validation: memory_profile must be one recognized by build_kmer_graph
-        _valid_memory_profiles = (
-            :full, :lightweight, :ultralight, :lightweight_quality, :ultralight_quality)
-        if !(memory_profile in _valid_memory_profiles)
-            error("memory_profile must be one of $(_valid_memory_profiles), got :$(memory_profile)")
+        if !(memory_profile in _VALID_MEMORY_PROFILES)
+            error("memory_profile must be one of $(_VALID_MEMORY_PROFILES), got :$(memory_profile)")
         end
 
         # Validation: corrector front-end must be a recognized mode
-        _valid_correctors = (:none, :iterative)
-        if !(corrector in _valid_correctors)
-            error("corrector must be one of $(_valid_correctors), got :$(corrector)")
+        if !(corrector in _VALID_CORRECTORS)
+            error("corrector must be one of $(_VALID_CORRECTORS), got :$(corrector)")
         end
 
         # Validation: corrector tier (only meaningful when corrector=:iterative,
         # but validate unconditionally so a typo is caught at construction time).
-        _valid_strategies = (:scalable, :exhaustive)
-        if !(effective_strategy in _valid_strategies)
-            error("strategy must be one of $(_valid_strategies), got :$(effective_strategy)")
+        if !(effective_strategy in _VALID_STRATEGIES)
+            error("strategy must be one of $(_VALID_STRATEGIES), got :$(effective_strategy)")
         end
 
         # Validation: sequencing_tech selects a correction ERROR PROFILE, not an
@@ -623,11 +664,11 @@ struct AssemblyConfig
             error("qualmer_prefilter_min_count must be positive, got " *
                   "qualmer_prefilter_min_count=$(effective_qualmer_prefilter_min_count)")
         end
-        if !(effective_qualmer_memory_profile in (:full, :lightweight_quality, :ultralight_quality))
+        if !(effective_qualmer_memory_profile in _VALID_QUALMER_MEMORY_PROFILES)
             error("qualmer_memory_profile must be :full, :lightweight_quality, or :ultralight_quality, " *
                   "got qualmer_memory_profile=:$(effective_qualmer_memory_profile)")
         end
-        if !(traversal_weighting in (:evidence, :quality))
+        if !(traversal_weighting in _VALID_TRAVERSAL_WEIGHTINGS)
             error("traversal_weighting must be :evidence or :quality, got " *
                   "traversal_weighting=:$(traversal_weighting)")
         end
@@ -645,6 +686,18 @@ struct AssemblyConfig
         if traversal_weighting == :evidence && traversal_min_quality != 60.0
             @warn "traversal_min_quality is only used when traversal_weighting=:quality " *
                   "and is ignored for traversal_weighting=:$(traversal_weighting)."
+        end
+        if !(reassembly_k_policy in (:connectivity, :fixed))
+            error("reassembly_k_policy must be :connectivity or :fixed, got " *
+                  "reassembly_k_policy=:$(reassembly_k_policy)")
+        end
+        if reassembly_k_policy == :fixed && !k_explicit
+            error("reassembly_k_policy=:fixed requires an explicit k: there is no " *
+                  "requested k to hold the re-assembly at.")
+        end
+        if reassembly_k_policy != :connectivity && corrector != :iterative
+            @warn "reassembly_k_policy is only used when corrector=:iterative and is " *
+                  "ignored for corrector=:$(corrector)."
         end
 
         # dedup_revcomp is now wired into the qualmer arm too (td-47di): the
@@ -680,7 +733,7 @@ struct AssemblyConfig
         end
 
         # Validation: Stage-2 layout selector (hybrid-OLC route (a), td-yymj).
-        if !(layout in (:native, :olc))
+        if !(layout in _VALID_LAYOUTS)
             error("layout must be :native or :olc, got :$(layout)")
         end
         # Read-type <-> tool taxonomy from the SINGLE source of truth (_olc_taxonomy).
@@ -792,7 +845,8 @@ struct AssemblyConfig
             olc_tool,
             olc_options,
             traversal_weighting,
-            traversal_min_quality
+            traversal_min_quality,
+            reassembly_k_policy
         )
     end
 end
@@ -2511,7 +2565,10 @@ function _assemble_with_iterative_corrector(
         # graph connected; clean / high-coverage (Illumina) reads keep the ceiling
         # UNCHANGED (byte-identical, graph-reuse stays eligible).
         reassembly_ceiling = config.k === nothing ? max_k : config.k
-        reassembly_k = select_reassembly_k(corrected_reads, reassembly_ceiling)
+        # `:fixed` (opt-in, td-yddpr.5) bypasses the connectivity criterion so a
+        # fixed-k comparator really assembles at the k it names.
+        reassembly_k = config.reassembly_k_policy == :fixed ? reassembly_ceiling :
+                       select_reassembly_k(corrected_reads, reassembly_ceiling)
         if reassembly_k != reassembly_ceiling
             _log_info(config,
                 "Re-assembly k adapted $(reassembly_ceiling) -> $(reassembly_k) " *
@@ -2608,6 +2665,7 @@ function _assemble_with_iterative_corrector(
         # connected (the un-shatter fix for high-error long reads).
         assembly.assembly_stats["reassembly_k_ceiling"] = reassembly_ceiling
         assembly.assembly_stats["reassembly_k"] = reassembly_k
+        assembly.assembly_stats["reassembly_k_policy"] = String(config.reassembly_k_policy)
         # Provenance (FIX 4): stamp BOTH the caller's requested skip_solid and the
         # value the tier actually used, so the tier's silent override cannot hide.
         # `skip_solid` is retained as the EFFECTIVE value for back-compat.
@@ -3124,13 +3182,41 @@ function _qualmer_graph_to_assembly(graph, num_input_sequences::Int, config;
     # per-base quality can influence `find_contigs_next` / `find_eulerian_paths_next` —
     # both are purely topological and expose no scoring hook.
     quality_pruned_vertices = 0
+    quality_mass_before = 0
+    quality_mass_pruned = 0
+    traversal_quality_vertices_before = Graphs.nv(graph)
     if config.traversal_weighting == :quality
+        vertices_before = traversal_quality_vertices_before
         graph,
-        quality_pruned_vertices = _prune_qualmer_graph_by_quality(
+        quality_pruned_vertices,
+        quality_mass_before,
+        quality_mass_pruned = _prune_qualmer_graph_by_quality(
             graph, config.traversal_min_quality)
+        if vertices_before > 0 && Graphs.nv(graph) == 0
+            throw(ArgumentError(
+                "traversal_min_quality=$(config.traversal_min_quality) pruned all " *
+                "$(vertices_before) vertices from a non-empty qualmer graph. Lower " *
+                "traversal_min_quality (the joint floor sums Phred across " *
+                "observations, so low-coverage or low-quality reads need a lower " *
+                "floor) or use traversal_weighting=:evidence."))
+        end
+        # No partial-prune warning, deliberately. Neither candidate signal separates
+        # a dangerous floor from a normal one:
+        #   * The share of VERTICES pruned is high on almost every legitimate :quality
+        #     run, because error k-mers outnumber genomic k-mers.
+        #   * The share of EVIDENCE MASS pruned is bounded below by roughly
+        #     1 - (1 - e)^k for per-base error rate e when errors are random (not
+        #     recurring): with a floor above the error bases' Phred, every such
+        #     error-containing k-mer occurrence is pruned. So on
+        #     noisy long reads or a high k it is high on every legitimate run, and it
+        #     stays low when a floor removes a whole low-coverage region while
+        #     high-coverage sequence keeps most of the mass.
+        # Both shares are recorded in assembly_stats (traversal_quality_* keys) so a
+        # caller can inspect them; only the unambiguous case, an emptied graph, is
+        # an error. A warning measured against an error-rate baseline is future work.
         _log_info(config,
             "Quality-weighted traversal (td-4e19d.2): pruned $(quality_pruned_vertices) " *
-            "vertices below joint Q$(config.traversal_min_quality)")
+            "of $(vertices_before) vertices below joint Q$(config.traversal_min_quality)")
     end
 
     cleanup_stats = nothing
@@ -3261,6 +3347,9 @@ function _qualmer_graph_to_assembly(graph, num_input_sequences::Int, config;
         "traversal_weighting" => string(config.traversal_weighting),
         "quality_influences_traversal" => config.traversal_weighting == :quality,
         "traversal_quality_pruned_vertices" => quality_pruned_vertices,
+        "traversal_quality_vertices_before" => traversal_quality_vertices_before,
+        "traversal_quality_mass_before" => quality_mass_before,
+        "traversal_quality_mass_pruned" => quality_mass_pruned,
         # Always true: canonical (undirected) qualmer reconstruction is now
         # orientation-aware for both sequence and per-base quality.
         "reconstruction_valid" => reconstruction_valid,
@@ -3481,8 +3570,9 @@ adapter all read from THIS table so they cannot drift out of sync. (Drift is
 exactly what let a stale `:metaflye` branch masquerade as "wired" before td-yymj's
 review.) The "taxonomy single-source" test in `hybrid_olc_config_test.jl` asserts
 `:auto` resolves to a member of the wired-tool set for every valid tech, and that
-`_run_olc_tool` rejects a tool not in it. (A stronger test iterating every wired
-tool through `_run_olc_tool` needs an external-wrapper stub — a follow-up.)
+`_run_olc_tool` rejects a tool not in it. The adapter-exhaustiveness test in the
+same file iterates every wired tool through `_run_olc_tool` via the `wrappers`
+stub seam, so conda and the real assembler wrappers do not run (td-yguy).
 """
 function _olc_taxonomy()
     return (
@@ -3551,7 +3641,34 @@ function _canu_read_type(sequencing_tech::Symbol)::String
 end
 
 """
-    _run_olc_tool(tool, corrected_fastq, outdir, config) -> contigs_fasta_path::String
+    _default_olc_tool_wrappers() -> NamedTuple
+
+Default assembler wrappers used by `_run_olc_tool`. Tests pass a stub
+NamedTuple via the `wrappers` keyword so conda and subprocess never run
+(td-yguy). Keys must stay in lockstep with `_olc_taxonomy()`'s wired tools;
+the "production default wrappers stay in lockstep" test in
+`hybrid_olc_config_test.jl` pins the key set, each value's arity and its
+`Mycelia.run_*` target.
+"""
+function _default_olc_tool_wrappers()
+    return (
+        megahit = (fastq, out, options) -> Mycelia.run_megahit(;
+            options..., fastq1 = fastq, outdir = out),
+        metaspades = (fastq, out, options) -> Mycelia.run_metaspades(;
+            options..., fastq1 = fastq, outdir = out),
+        flye = (fastq, out, options, read_type) -> Mycelia.run_flye(;
+            options..., fastq = fastq, outdir = out, read_type = read_type),
+        metaflye = (fastq, out, options, read_type) -> Mycelia.run_metaflye(;
+            options..., fastq = fastq, outdir = out, read_type = read_type),
+        canu = (fastq, out, options, read_type) -> Mycelia.run_canu(;
+            options..., fastq = fastq, outdir = out, read_type = read_type),
+        hifiasm = (fastq, out, options) -> Mycelia.run_hifiasm(;
+            options..., fastq = fastq, outdir = out),
+    )
+end
+
+"""
+    _run_olc_tool(tool, corrected_fastq, outdir, config; wrappers) -> contigs_fasta_path::String
 
 Per-tool argument adapter: the external-assembler wrappers have non-uniform
 signatures, so map each wired `tool` onto its wrapper call and return the path to
@@ -3566,32 +3683,36 @@ than a return field; Flye/metaFlye/Canu return their assembly under `.assembly`.
 Julia resolves duplicate keywords rightmost-wins, so managed keys must come last.
 (The constructor also rejects reserved keys — incl. `:read_type` — but this
 ordering keeps the invariant even if that guard is ever relaxed.)
+
+`wrappers` defaults to `_default_olc_tool_wrappers()`. Tests replace it with
+stubs so this adapter can be exercised without conda or a real assembler.
 """
 function _run_olc_tool(tool::Symbol, corrected_fastq::AbstractString,
-        outdir::AbstractString, config::AssemblyConfig)::String
+        outdir::AbstractString, config::AssemblyConfig;
+        wrappers::NamedTuple = _default_olc_tool_wrappers())::String
     fastq = String(corrected_fastq)
     out = String(outdir)
     if tool == :megahit
-        result = Mycelia.run_megahit(; config.olc_options..., fastq1 = fastq, outdir = out)
+        result = wrappers.megahit(fastq, out, config.olc_options)
         return result.contigs
     elseif tool == :metaspades
-        result = Mycelia.run_metaspades(; config.olc_options..., fastq1 = fastq, outdir = out)
+        result = wrappers.metaspades(fastq, out, config.olc_options)
         return result.contigs
     elseif tool == :flye
-        result = Mycelia.run_flye(; config.olc_options..., fastq = fastq, outdir = out,
-            read_type = _flye_read_type(config.sequencing_tech))
+        result = wrappers.flye(fastq, out, config.olc_options,
+            _flye_read_type(config.sequencing_tech))
         return result.assembly
     elseif tool == :metaflye
-        result = Mycelia.run_metaflye(; config.olc_options..., fastq = fastq, outdir = out,
-            read_type = _flye_read_type(config.sequencing_tech))
+        result = wrappers.metaflye(fastq, out, config.olc_options,
+            _flye_read_type(config.sequencing_tech))
         return result.assembly
     elseif tool == :canu
         # genome_size comes from olc_options (required — constructor-validated).
-        result = Mycelia.run_canu(; config.olc_options..., fastq = fastq, outdir = out,
-            read_type = _canu_read_type(config.sequencing_tech))
+        result = wrappers.canu(fastq, out, config.olc_options,
+            _canu_read_type(config.sequencing_tech))
         return result.assembly
     elseif tool == :hifiasm
-        result = Mycelia.run_hifiasm(; config.olc_options..., fastq = fastq, outdir = out)
+        result = wrappers.hifiasm(fastq, out, config.olc_options)
         contigs = Mycelia.hifiasm_primary_contigs(result)
         contigs === nothing && error("_run_olc_tool: hifiasm produced no primary " *
               "contigs (.p_ctg.fa) in $(out)")
