@@ -219,6 +219,12 @@ is by changing the vertex set they traverse.
 Operates on a deepcopy: the caller's graph (which may be the corrector's reused
 final-pass graph) must not be mutated. Vertices with no recoverable quality are KEPT,
 for the same reason as `_qualmer_vertex_score`: absent evidence is not bad evidence.
+
+Returns `(pruned_graph, n_deleted, quality_mass_before, quality_mass_pruned)`. The two
+mass terms are evidence-entry counts (`Rhizomorph.count_evidence`) summed over the
+vertices that HAVE recoverable quality — before pruning, and over the vertices pruned —
+so the caller can judge how much observation mass the floor removed, not just how many
+vertices. They are gathered in the same pass that reads each vertex's quality.
 """
 function _prune_qualmer_graph_by_quality(graph, min_quality::Float64)
     pruned = deepcopy(graph)
@@ -229,15 +235,27 @@ function _prune_qualmer_graph_by_quality(graph, min_quality::Float64)
     # deleted for scoring "below Q20". Here, no quality means no opinion, so keep it.
     labels = collect(MetaGraphsNext.labels(pruned))
     doomed = eltype(labels)[]
+    quality_mass_before = 0
+    quality_mass_pruned = 0
     for label in labels
-        confidence = _qualmer_joint_confidence(pruned[label])
+        vertex_data = pruned[label]
+        confidence = _qualmer_joint_confidence(vertex_data)
         confidence === nothing && continue
-        confidence < min_quality && push!(doomed, label)
+        mass = Rhizomorph.count_evidence(vertex_data)
+        quality_mass_before += mass
+        if confidence < min_quality
+            push!(doomed, label)
+            quality_mass_pruned += mass
+        end
     end
+    n_deleted = 0
     for label in doomed
-        haskey(pruned, label) && delete!(pruned, label)
+        if haskey(pruned, label)
+            delete!(pruned, label)
+            n_deleted += 1
+        end
     end
-    return pruned, length(doomed)
+    return pruned, n_deleted, quality_mass_before, quality_mass_pruned
 end
 
 function _qualmer_vertex_quality_scores(vertex_data)
@@ -457,16 +475,17 @@ struct AssemblyConfig
     # `:evidence`.
     #
     # This is on the JOINT (summed-across-observations) Phred scale of
-    # `planning-docs/rhizomorph-graph-ecosystem-plan.md:498-550`, which runs 0-255, NOT
-    # the 0-60 single-observation scale. Its documented confidence bands:
-    #   10-30    low        (a few low-quality observations)
-    #   30-60    moderate   (a typical SINGLE high-quality observation)
-    #   60-100   high       (multiple high-quality observations)
-    #   100-255  extreme    (many high-quality observations; essentially certain)
-    # The 60.0 default is therefore "require more than one high-quality observation" —
-    # the threshold at which compounding evidence starts to mean something. Set it
-    # explicitly for low-coverage data, where demanding multiple observations of every
-    # k-mer will prune real sequence.
+    # `planning-docs/rhizomorph-graph-ecosystem-plan.md`, which runs 0-255, NOT
+    # the 0-60 single-observation scale. The planning-doc confidence bands that
+    # once justified the 60.0 default ("60-100 high, 100-255 extreme /
+    # essentially certain") are withdrawn by
+    # `docs/design/2026-08-05-joint-quality-aggregation-adr.md`. The default
+    # itself is unchanged. Under real binned Illumina quality the floor is
+    # often just a coverage gate (n >= 2). Set it explicitly for low-coverage
+    # data, where demanding multiple observations of every k-mer will prune
+    # real sequence. An in-range floor that would empty a non-empty graph is
+    # an error. The pruned vertex and evidence-mass shares are reported in
+    # assembly_stats (traversal_quality_* keys); a partial prune does not warn.
     traversal_min_quality::Float64
 
     # How the corrector route picks its RE-ASSEMBLY k (td-yddpr.5). Only consulted
@@ -3163,13 +3182,41 @@ function _qualmer_graph_to_assembly(graph, num_input_sequences::Int, config;
     # per-base quality can influence `find_contigs_next` / `find_eulerian_paths_next` —
     # both are purely topological and expose no scoring hook.
     quality_pruned_vertices = 0
+    quality_mass_before = 0
+    quality_mass_pruned = 0
+    traversal_quality_vertices_before = Graphs.nv(graph)
     if config.traversal_weighting == :quality
+        vertices_before = traversal_quality_vertices_before
         graph,
-        quality_pruned_vertices = _prune_qualmer_graph_by_quality(
+        quality_pruned_vertices,
+        quality_mass_before,
+        quality_mass_pruned = _prune_qualmer_graph_by_quality(
             graph, config.traversal_min_quality)
+        if vertices_before > 0 && Graphs.nv(graph) == 0
+            throw(ArgumentError(
+                "traversal_min_quality=$(config.traversal_min_quality) pruned all " *
+                "$(vertices_before) vertices from a non-empty qualmer graph. Lower " *
+                "traversal_min_quality (the joint floor sums Phred across " *
+                "observations, so low-coverage or low-quality reads need a lower " *
+                "floor) or use traversal_weighting=:evidence."))
+        end
+        # No partial-prune warning, deliberately. Neither candidate signal separates
+        # a dangerous floor from a normal one:
+        #   * The share of VERTICES pruned is high on almost every legitimate :quality
+        #     run, because error k-mers outnumber genomic k-mers.
+        #   * The share of EVIDENCE MASS pruned is bounded below by roughly
+        #     1 - (1 - e)^k for per-base error rate e when errors are random (not
+        #     recurring): with a floor above the error bases' Phred, every such
+        #     error-containing k-mer occurrence is pruned. So on
+        #     noisy long reads or a high k it is high on every legitimate run, and it
+        #     stays low when a floor removes a whole low-coverage region while
+        #     high-coverage sequence keeps most of the mass.
+        # Both shares are recorded in assembly_stats (traversal_quality_* keys) so a
+        # caller can inspect them; only the unambiguous case, an emptied graph, is
+        # an error. A warning measured against an error-rate baseline is future work.
         _log_info(config,
             "Quality-weighted traversal (td-4e19d.2): pruned $(quality_pruned_vertices) " *
-            "vertices below joint Q$(config.traversal_min_quality)")
+            "of $(vertices_before) vertices below joint Q$(config.traversal_min_quality)")
     end
 
     cleanup_stats = nothing
@@ -3300,6 +3347,9 @@ function _qualmer_graph_to_assembly(graph, num_input_sequences::Int, config;
         "traversal_weighting" => string(config.traversal_weighting),
         "quality_influences_traversal" => config.traversal_weighting == :quality,
         "traversal_quality_pruned_vertices" => quality_pruned_vertices,
+        "traversal_quality_vertices_before" => traversal_quality_vertices_before,
+        "traversal_quality_mass_before" => quality_mass_before,
+        "traversal_quality_mass_pruned" => quality_mass_pruned,
         # Always true: canonical (undirected) qualmer reconstruction is now
         # orientation-aware for both sequence and per-base quality.
         "reconstruction_valid" => reconstruction_valid,
