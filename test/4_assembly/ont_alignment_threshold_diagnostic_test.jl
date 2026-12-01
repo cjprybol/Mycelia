@@ -319,6 +319,175 @@ Test.@testset "ONT alignment-threshold diagnostic helpers" begin
             end
         end
     end
+
+    Test.@testset "assert_reference_matches_organism fails loud on a mismatch" begin
+        # td-19c7. The path is built from the organism's own accession, so a
+        # filename check cannot see a file that contains the wrong genome.
+        # The helper checks the FASTA header accession and the sequence length
+        # against ORGANISMS' size.
+        organisms = [("Lambda", "NC_001416", 8), ("T4", "NC_000866", 12)]
+        mktempdir() do dir
+            lambda_ref = joinpath(dir, "NC_001416.fna")
+            t4_ref = joinpath(dir, "NC_000866.fna")
+            write(lambda_ref, ">NC_001416.1 Escherichia phage Lambda\nACGTACGT\n")
+            write(t4_ref, ">NC_000866.4 Enterobacteria phage T4\nACGTACGTACGT\n")
+            Test.@test assert_reference_matches_organism(
+                "Lambda", lambda_ref; organisms = organisms) === nothing
+            Test.@test assert_reference_matches_organism(
+                "T4", t4_ref; organisms = organisms) === nothing
+
+            err = try
+                assert_reference_matches_organism("T4", lambda_ref; organisms = organisms)
+                nothing
+            catch e
+                e
+            end
+            Test.@test err isa ErrorException
+            Test.@test occursin("T4", err.msg)
+            Test.@test occursin("NC_001416", err.msg)
+            Test.@test occursin("NC_000866", err.msg)
+
+            # Right filename, wrong genome: Lambda's sequence stored at T4's path.
+            wrong = joinpath(dir, "placed", "NC_000866.fna")
+            mkpath(dirname(wrong))
+            write(wrong, ">NC_001416.1 Escherichia phage Lambda\nACGTACGT\n")
+            err_header = try
+                assert_reference_matches_organism("T4", wrong; organisms = organisms)
+                nothing
+            catch e
+                e
+            end
+            Test.@test err_header isa ErrorException
+            Test.@test occursin("FASTA header", err_header.msg)
+            Test.@test occursin("NC_000866", err_header.msg)
+
+            # Right header accession, wrong length.
+            write(t4_ref, ">NC_000866.4 Enterobacteria phage T4\nACGT\n")
+            err_len = try
+                assert_reference_matches_organism("T4", t4_ref; organisms = organisms)
+                nothing
+            catch e
+                e
+            end
+            Test.@test err_len isa ErrorException
+            Test.@test occursin("sequence length 4 does not match", err_len.msg)
+            Test.@test occursin("size 12", err_len.msg)
+        end
+
+        err_unknown = try
+            assert_reference_matches_organism("phi29", joinpath("refs", "NC_001416.fna"))
+            nothing
+        catch e
+            e
+        end
+        Test.@test err_unknown isa ErrorException
+        Test.@test occursin("phi29", err_unknown.msg)
+
+        # The entry point must build its reference map through build_references,
+        # which validates every file (tested below). The pattern is anchored to
+        # the start of a line, so a commented-out call does not satisfy it.
+        src = read(
+            joinpath(@__DIR__, "..", "..", "benchmarking",
+                "ont_alignment_threshold_diagnostic.jl"),
+            String)
+        Test.@test occursin(r"^\s*references\s*=\s*build_references\(SWEEP_DIR\)"m, src)
+    end
+
+    Test.@testset "build_references validates every reference before returning" begin
+        # td-19c7. build_references is the production caller of
+        # assert_reference_matches_organism, and it runs before the pre-flight,
+        # so a bad reference stops the run before any QUAST work.
+        organisms = [("Lambda", "NC_001416", 8), ("T4", "NC_000866", 12)]
+        mktempdir() do sweep_dir
+            refs = joinpath(sweep_dir, "refs")
+            mkpath(refs)
+            write(joinpath(refs, "NC_001416.fna"),
+                ">NC_001416.1 Escherichia phage Lambda\nACGTACGT\n")
+
+            # T4 has no file yet: it is left out, not an error.
+            only_lambda = build_references(sweep_dir; organisms = organisms)
+            Test.@test only_lambda == Dict("Lambda" => joinpath(refs, "NC_001416.fna"))
+
+            # Correct T4 file: both organisms are returned.
+            write(joinpath(refs, "NC_000866.fna"),
+                ">NC_000866.4 Enterobacteria phage T4\nACGTACGTACGT\n")
+            both = build_references(sweep_dir; organisms = organisms)
+            Test.@test sort(collect(keys(both))) == ["Lambda", "T4"]
+
+            # Right filename, wrong genome: Lambda's record saved as T4's file.
+            write(joinpath(refs, "NC_000866.fna"),
+                ">NC_001416.1 Escherichia phage Lambda\nACGTACGT\n")
+            err = try
+                build_references(sweep_dir; organisms = organisms)
+                nothing
+            catch e
+                e
+            end
+            Test.@test err isa ErrorException
+            Test.@test occursin("FASTA header", err.msg)
+            Test.@test occursin("organism T4", err.msg)
+
+            # Right header, truncated sequence.
+            write(joinpath(refs, "NC_000866.fna"),
+                ">NC_000866.4 Enterobacteria phage T4\nACGTACGT\n")
+            err_len = try
+                build_references(sweep_dir; organisms = organisms)
+                nothing
+            catch e
+                e
+            end
+            Test.@test err_len isa ErrorException
+            Test.@test occursin("sequence length 8 does not match", err_len.msg)
+
+            # A header that only mentions the accession later in its text no
+            # longer passes: the first token must be the accession.
+            write(joinpath(refs, "NC_000866.fna"),
+                ">X99999.1 similar to NC_000866\nACGTACGTACGT\n")
+            err_tok = try
+                build_references(sweep_dir; organisms = organisms)
+                nothing
+            catch e
+                e
+            end
+            Test.@test err_tok isa ErrorException
+            Test.@test occursin("FASTA header", err_tok.msg)
+        end
+    end
+
+    Test.@testset "rescorable_cells drops unusable cells and is testable (td-6mzb)" begin
+        # The skip predicates and the all-skipped failure used to live only
+        # inside `if abspath(PROGRAM_FILE) == @__FILE__`, which no test
+        # enters. Extracting them lets both skip reasons, and the
+        # every-cell-skipped failure, be pinned.
+        mktempdir() do dir
+            function cell(id, organism; contigs = false)
+                cell_dir = joinpath(dir, id)
+                mkpath(cell_dir)
+                if contigs
+                    write(joinpath(cell_dir, "contigs.fasta"), ">c\nACGT\n")
+                end
+                return Dict(
+                    "cell_id" => id,
+                    "cell_dir" => cell_dir,
+                    "organism" => organism
+                )
+            end
+            good = cell("Lambda__ont__k21__30x__seed42", "Lambda"; contigs = true)
+            missing_fa = cell("T4__ont__k21__30x__seed42", "T4"; contigs = false)
+            unknown = cell("X__ont__k21__30x__seed42", "UnknownOrg"; contigs = true)
+            references = Dict("Lambda" => "/tmp/fake-lambda.fna",
+                "T4" => "/tmp/fake-t4.fna")
+
+            kept = rescorable_cells([good, missing_fa, unknown], references)
+            Test.@test length(kept) == 1
+            Test.@test kept[1]["cell_id"] == good["cell_id"]
+
+            Test.@test !all_selected_cells_unusable([good, missing_fa], kept)
+            Test.@test all_selected_cells_unusable(
+                [missing_fa, unknown], rescorable_cells([missing_fa, unknown], references))
+            Test.@test !all_selected_cells_unusable(NamedTuple[], NamedTuple[])
+        end
+    end
 end
 
 end  # module

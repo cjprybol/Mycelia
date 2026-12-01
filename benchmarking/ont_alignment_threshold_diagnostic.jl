@@ -309,6 +309,146 @@ function write_threshold_table(out_dir, rows; sweep_dir = SWEEP_DIR)
     return df
 end
 
+"""
+    assert_reference_matches_organism(organism, reference; organisms = ORGANISMS)
+
+Fail loudly unless `reference` is the genome recorded for `organism` in
+`organisms`. Three checks, all fail-closed:
+
+  * the FASTA basename (without extension) is the organism's accession;
+  * the first token of the first FASTA header, version suffix removed, is that
+    accession;
+  * the summed sequence length equals the recorded genome size exactly.
+
+`build_references` builds each path from the organism's own accession, so for
+that caller the filename check cannot fire; the header and length checks are
+the ones that catch a file holding the wrong genome.
+
+A wrong-reference rescore returns well-formed all-missing QUAST metrics. This
+script's own INTERPRETATION block reads "genome fraction stays near zero even
+at 80%" as evidence for an assembler defect, so a mismatched reference would
+supply that evidence while looking entirely normal (td-19c7).
+"""
+function assert_reference_matches_organism end
+
+function _reference_fasta_header_and_length(path::AbstractString)
+    isfile(path) || error("reference file does not exist: $(path)")
+    header = ""
+    seqlen = 0
+    open(path) do io
+        for line in eachline(io)
+            if isempty(line)
+                continue
+            elseif startswith(line, '>')
+                if isempty(header)
+                    header = line
+                end
+            else
+                seqlen += count(!isspace, line)
+            end
+        end
+    end
+    isempty(header) && error("reference $(path) has no FASTA header")
+    return (header = header, length = seqlen)
+end
+
+function assert_reference_matches_organism(organism, reference; organisms = ORGANISMS)
+    organism_s = String(organism)
+    reference_s = String(reference)
+    accession = first(splitext(basename(reference_s)))
+    expected = nothing
+    expected_size = nothing
+    for (org, acc, genome_size) in organisms
+        if String(org) == organism_s
+            expected = String(acc)
+            expected_size = genome_size
+            break
+        end
+    end
+    if expected === nothing
+        error("unknown organism $(repr(organism_s)); not in ORGANISMS")
+    end
+    if accession != expected
+        error("reference $(reference_s) accession $(accession) does not match " *
+              "organism $(organism_s) (expected $(expected))")
+    end
+    # The path is built from the accession, so the filename check above cannot
+    # see a file whose contents are a different genome (td-19c7).
+    record = _reference_fasta_header_and_length(reference_s)
+    header_tokens = split(record.header[2:end])
+    header_accession = isempty(header_tokens) ? "" :
+                       first(split(first(header_tokens), '.'))
+    if header_accession != expected
+        error("reference $(reference_s) FASTA header $(record.header) does not " *
+              "name accession $(expected) for organism $(organism_s)")
+    end
+    # Exact equality is deliberate. The sweep accepts a download within 20% of
+    # the recorded size; a new NCBI version that passes there fails here, which
+    # is the safe direction for a guard whose failure mode is silent evidence.
+    if record.length != expected_size
+        error("reference $(reference_s) sequence length $(record.length) does not " *
+              "match organism $(organism_s) size $(expected_size)")
+    end
+    return nothing
+end
+
+"""
+    build_references(sweep_dir; organisms = ORGANISMS) -> Dict{String, String}
+
+Map each organism to its reference FASTA under `sweep_dir/refs/<accession>.fna`,
+validating every file found with `assert_reference_matches_organism` before it
+is returned. Organisms with no file are left out; `rescorable_cells` then skips
+their cells.
+
+Validation happens here, once per reference and before the pre-flight, so a
+wrong genome stops the run before any QUAST time is spent. Validating inside
+the rescoring loop instead would let every earlier cell's QUAST runs complete
+and then discard them all at the first bad reference.
+"""
+function build_references(sweep_dir; organisms = ORGANISMS)
+    references = Dict{String, String}()
+    for (org, acc, _size) in organisms
+        path = joinpath(sweep_dir, "refs", "$(acc).fna")
+        isfile(path) || continue
+        assert_reference_matches_organism(org, path; organisms = organisms)
+        references[String(org)] = path
+    end
+    return references
+end
+
+"""
+    rescorable_cells(selected, references) -> Vector
+
+Return the cells that have a `contigs.fasta` and a reference for their
+organism. The two skip predicates used to live only inside the
+`PROGRAM_FILE` entry point, so they could not be pinned by a test.
+"""
+function rescorable_cells(selected, references)
+    return filter(selected) do cell
+        if !isfile(joinpath(cell["cell_dir"], "contigs.fasta"))
+            @warn "contigs missing; skipping" cell = cell["cell_id"]
+            return false
+        end
+        if !haskey(references, cell["organism"])
+            @warn "no reference for organism; skipping cell" organism=cell["organism"] cell=cell["cell_id"]
+            return false
+        end
+        return true
+    end
+end
+
+"""
+    all_selected_cells_unusable(selected, rescorable) -> Bool
+
+True when cells were selected and every one was unusable. That is a
+failure shape, not a no-op: the sweep tree has censored cells worth
+rescoring and this host cannot rescore any of them. The entry point
+exits 1 in this case so a shell driver does not read success.
+"""
+function all_selected_cells_unusable(selected, rescorable)
+    isempty(rescorable) && !isempty(selected)
+end
+
 if abspath(PROGRAM_FILE) == @__FILE__
     println("=== ONT alignment-threshold diagnostic (td-4e19d.28) ===")
     println("Start: $(Dates.now())")
@@ -322,11 +462,9 @@ if abspath(PROGRAM_FILE) == @__FILE__
     # reconstructions at all — i.e. as support for an assembler defect, the most
     # consequential hypothesis the sweep tests. A wrong-reference comparison
     # would have supplied that evidence while looking entirely normal.
-    references = Dict{String, String}()
-    for (org, acc, _size) in ORGANISMS
-        path = joinpath(SWEEP_DIR, "refs", "$(acc).fna")
-        isfile(path) && (references[org] = path)
-    end
+    # build_references also validates each file's contents (header accession,
+    # length) here, before the pre-flight and before any QUAST work.
+    references = build_references(SWEEP_DIR)
     isempty(references) &&
         error("no reference FASTA found under $(joinpath(SWEEP_DIR, "refs")). " *
               "Run the sweep first.")
@@ -353,17 +491,7 @@ if abspath(PROGRAM_FILE) == @__FILE__
     # contigs are the bulky ones an operator deletes to reclaim space (the
     # .gitignore advertises ~149k contigs for ONT/30x/k=11) while keeping the
     # small JSON checkpoints that put the cell in `selected` in the first place.
-    rescorable = filter(selected) do cell
-        if !isfile(joinpath(cell["cell_dir"], "contigs.fasta"))
-            @warn "contigs missing; skipping" cell = cell["cell_id"]
-            return false
-        end
-        if !haskey(references, cell["organism"])
-            @warn "no reference for organism; skipping cell" organism=cell["organism"] cell=cell["cell_id"]
-            return false
-        end
-        return true
-    end
+    rescorable = rescorable_cells(selected, references)
     length(rescorable) == length(selected) ||
         println("  rescorable after dropping unusable cells: $(length(rescorable))")
 
@@ -373,7 +501,7 @@ if abspath(PROGRAM_FILE) == @__FILE__
     # gitignored). Without this the script printed only "End: <timestamp>" and
     # exited 0, which a shell driver reads as success. Note the asymmetry it
     # corrects: the isempty(selected) case above already explains itself.
-    if isempty(rescorable) && !isempty(selected)
+    if all_selected_cells_unusable(selected, rescorable)
         println("  (every selected cell was unusable on this host — nothing " *
                 "was rescored and nothing was written)")
         @warn "all $(length(selected)) selected cells were skipped; the sweep " *
