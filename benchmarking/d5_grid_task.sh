@@ -79,7 +79,8 @@ OUTDIR="$(realpath "${OUTDIR}")" || { echo "ERROR: cannot resolve D5_OUTDIR" >&2
 # Four Julia threads on every site, as in the toy run (array 61473595), so the
 # thread count is one configuration across sites. The CPU allocation is not:
 # a wrapper requesting fewer than 4 CPUs (LRC requests 2) oversubscribes, which
-# can change wall_seconds, so compare wall times only within one allocation.
+# can change wall_seconds. Compare wall times across allocations only where
+# that comparison was measured (see run_d5_grid_lrc.sbatch).
 export JULIA_NUM_THREADS=4
 # The depot holds the packages and the conda environments the tools come from,
 # so the grid uses the site's depot, never one inherited from the submit shell:
