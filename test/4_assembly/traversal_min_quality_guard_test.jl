@@ -102,11 +102,13 @@ Test.@testset "traversal_min_quality guards (td-zhua)" begin
         Test.@test occursin("traversal_weighting=:evidence", msg)
     end
 
-    Test.@testset "pruning most of the evidence mass warns" begin
+    Test.@testset "a partial prune records the pruned evidence mass without warning" begin
         # Q40 k-mers (joint 40) plus a longer stretch of Q2 k-mers (joint 2 per
         # observation) so a floor of 20 prunes a majority of the observation mass
         # but not all of it. Python model of this fixture (not the Julia path):
-        # 55 of 89 evidence entries pruned (0.62), 35 of 68 vertices.
+        # 55 of 89 evidence entries pruned (0.62), 35 of 68 vertices. There is
+        # deliberately no partial-prune warning (see the comment at the prune
+        # call in assembly.jl); the shares are reported in assembly_stats.
         reads = vcat(
             singleton_fastq(HIGH_REF, 'I'; prefix = "h"),
             singleton_fastq(LOW_REF, '#'; prefix = "l"),
@@ -123,9 +125,9 @@ Test.@testset "traversal_min_quality guards (td-zhua)" begin
         end
         Test.@test err === nothing
         # Singleton k-mer reads have no transitions, so contigs may be empty;
-        # the guard is that a partial prune must not error and must warn.
+        # the guard is that a partial prune does not error or warn.
         Test.@test result !== nothing
-        Test.@test any(occursin("traversal_min_quality=", w) for w in warnings)
+        Test.@test !any(occursin("traversal_min_quality=", w) for w in warnings)
         stats = result === nothing ? Dict{String,Any}() : result.assembly_stats
         Test.@test haskey(stats, "traversal_quality_vertices_before")
         Test.@test haskey(stats, "traversal_quality_mass_before")
@@ -145,12 +147,13 @@ Test.@testset "traversal_min_quality guards (td-zhua)" begin
         end
     end
 
-    Test.@testset "ordinary :quality run on the oracle fixture does not warn" begin
+    Test.@testset "ordinary :quality run on the oracle fixture records both shares" begin
         # Same construction as test/4_assembly/qualmer_quality_channel_test.jl:
         # 600 bp genome, k=11, 120 bp reads at 12x, 2% substitutions; errors Q2,
         # clean bases Q40; default floor 60. The floor prunes most VERTICES here
         # (error k-mers are many, each seen about once; ~70% in a Python model)
-        # but little evidence MASS (~20%), so the warning must stay silent.
+        # but less than half the evidence MASS (~20%; at least 1 - 0.98^11 = 0.20).
+        # Neither share triggers a warning; both are reported in assembly_stats.
         rng = StableRNGs.StableRNG(4219)
         bases_pool =
             [BioSequences.DNA_A, BioSequences.DNA_C, BioSequences.DNA_G, BioSequences.DNA_T]
@@ -194,8 +197,8 @@ Test.@testset "traversal_min_quality guards (td-zhua)" begin
         else
             Test.@test false
         end
-        # The vertex share is what a vertex-count warning would have used; pin
-        # that the fixture really is the case that motivated weighting by mass.
+        # Pin that the two recorded shares really differ on ordinary data, which is
+        # why neither is used as a warning trigger.
         if haskey(stats, "traversal_quality_vertices_before") &&
            haskey(stats, "traversal_quality_pruned_vertices")
             Test.@test stats["traversal_quality_pruned_vertices"] /

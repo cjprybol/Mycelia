@@ -3192,26 +3192,19 @@ function _qualmer_graph_to_assembly(graph, num_input_sequences::Int, config;
                 "observations, so low-coverage or low-quality reads need a lower " *
                 "floor) or use traversal_weighting=:evidence."))
         end
-        # Warn on the share of EVIDENCE MASS pruned, not the share of vertices.
-        # Error k-mers routinely outnumber genomic k-mers, so an ordinary floor
-        # prunes most VERTICES on almost every legitimate :quality run (~70% on the
-        # qualmer_quality_channel_test oracle fixture), and a vertex-share warning
-        # would fire constantly and be ignored. But each error k-mer carries few
-        # observations, so removing them removes little mass (~20% on that
-        # fixture). A floor that removes most of the observation mass is cutting
-        # into well-observed sequence, which is the dangerous case. Mass is the
-        # evidence-entry count, summed only over vertices that have quality data
-        # (quality-less vertices are never pruned, so they would only dilute it).
-        if quality_mass_before > 0 &&
-           quality_mass_pruned / quality_mass_before >= 0.5
-            @warn "traversal_min_quality=$(config.traversal_min_quality) pruned " *
-                  "$(quality_mass_pruned) of $(quality_mass_before) quality-bearing " *
-                  "observations " *
-                  "($(round(100 * quality_mass_pruned / quality_mass_before; digits=1))%; " *
-                  "$(quality_pruned_vertices) of $(vertices_before) vertices) from the " *
-                  "qualmer graph. Most of the evidence is below the floor; consider a " *
-                  "lower traversal_min_quality or traversal_weighting=:evidence."
-        end
+        # No partial-prune warning, deliberately. Neither candidate signal separates
+        # a dangerous floor from a normal one:
+        #   * The share of VERTICES pruned is high on almost every legitimate :quality
+        #     run, because error k-mers outnumber genomic k-mers.
+        #   * The share of EVIDENCE MASS pruned is bounded below by roughly
+        #     1 - (1 - e)^k for per-base error rate e: with a floor above the error
+        #     bases' Phred, every error-containing k-mer occurrence is pruned. So on
+        #     noisy long reads or a high k it is high on every legitimate run, and it
+        #     stays low when a floor removes a whole low-coverage region while
+        #     high-coverage sequence keeps most of the mass.
+        # Both shares are recorded in assembly_stats (traversal_quality_* keys) so a
+        # caller can inspect them; only the unambiguous case, an emptied graph, is
+        # an error. A warning measured against an error-rate baseline is future work.
         _log_info(config,
             "Quality-weighted traversal (td-4e19d.2): pruned $(quality_pruned_vertices) " *
             "of $(vertices_before) vertices below joint Q$(config.traversal_min_quality)")
