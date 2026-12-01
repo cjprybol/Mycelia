@@ -396,19 +396,35 @@ end
 # solid FRACTION of k-mer occurrences approximates (1-e)^k_ref, so
 # e ≈ 1 - solid_fraction^(1/k_ref). Because an indel disrupts many downstream
 # k-mers, this (correctly) reports a higher effective error for indel-heavy reads.
-# Windows are counted with the canonical hash (td-05hf): a k-mer and its reverse
-# complement are one locus. The strand-sensitive hash splits them and inflates
-# this estimate on double-stranded reads.
+# For DNA read sets, windows are counted with the canonical hash (td-05hf): a
+# k-mer and its reverse complement are one locus. The strand-sensitive hash
+# splits them and inflates this estimate on double-stranded reads. The
+# complement is only defined for DNA, so a read set containing any character
+# other than A/C/G/T/N (protein, RNA) keeps the strand-sensitive count:
+# complementing a protein window would merge unrelated windows (A<->T, C<->G
+# are also amino-acid letters), and RNA's U has no DNA complement.
+function _dynamic_k_is_dna_alphabet(character_sequences)::Bool
+    for characters in character_sequences
+        for c in characters
+            c in ('A', 'C', 'G', 'T', 'N') || return false
+        end
+    end
+    return true
+end
+
 function _kmer_spectrum_residual_error(reads, k_ref::Int, solid_min::Int)::Float64
     sequences = _collect_dynamic_k_sequences(reads)
     isempty(sequences) && return 0.0
     character_sequences = _dynamic_k_character_sequences(sequences)
+    canonical = _dynamic_k_is_dna_alphabet(character_sequences)
     counts = Dict{UInt64, Int}()
     total_occurrences = 0
     for characters in character_sequences
         if length(characters) >= k_ref
             for start_index in 1:(length(characters) - k_ref + 1)
-                kmer_hash = _dynamic_k_canonical_window_hash(characters, start_index, k_ref)
+                kmer_hash = canonical ?
+                            _dynamic_k_canonical_window_hash(characters, start_index, k_ref) :
+                            _dynamic_k_window_hash(characters, start_index, k_ref)
                 counts[kmer_hash] = get(counts, kmer_hash, 0) + 1
                 total_occurrences += 1
             end
@@ -453,9 +469,11 @@ this estimate; this remains as an interpretable, reference-free error readout (a
 direct callers/tests). Combines two signals and returns the more conservative
 (higher-error) one, clamped to `[0, 0.5)`:
 
-- **k-mer spectrum** (always available): solid-fraction of canonical k-mer
-  occurrences at `k_ref` (a window and its reverse complement share one count),
-  inverted through the survival model `(1-e)^k_ref`.
+- **k-mer spectrum** (always available): solid-fraction of k-mer occurrences at
+  `k_ref`, inverted through the survival model `(1-e)^k_ref`. For DNA read sets
+  (only A/C/G/T/N, case-insensitive) k-mers are canonical: a window and its
+  reverse complement share one count. Any other character (protein, RNA `U`)
+  switches the whole read set to strand-sensitive counting.
 - **per-base Q-values** (FASTQ input only): `mean(10^(-Q/10))`.
 
 `reads` may be FASTQ/FASTA records, strings, or `BioSequence`s.

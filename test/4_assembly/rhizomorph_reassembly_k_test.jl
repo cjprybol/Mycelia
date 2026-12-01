@@ -276,10 +276,11 @@ Test.@testset "residual error matches for a read and its reverse complement (td-
 
     Test.@test Mycelia.Rhizomorph.estimate_residual_error([read, rc]; k_ref = k) ==
                Mycelia.Rhizomorph.estimate_residual_error([read, read]; k_ref = k)
-    Test.@test Mycelia.Rhizomorph.estimate_residual_error([read]; k_ref = k) ==
-               Mycelia.Rhizomorph.estimate_residual_error([rc]; k_ref = k)
-    Test.@test Mycelia.Rhizomorph.estimate_residual_error([lowercase(read)]; k_ref = k) ==
-               Mycelia.Rhizomorph.estimate_residual_error([rc]; k_ref = k)
+    # Strand counts add: two forward copies plus one reverse complement reach
+    # solid_min = 3 (a strand-sensitive count leaves the reverse complement a
+    # singleton and the forward window below the threshold).
+    Test.@test Mycelia.Rhizomorph._kmer_spectrum_residual_error([read, read, rc], k, 3) ==
+               0.0
 
     # Several windows, none repeated inside the read and none shared with the
     # reverse complement under the strand-sensitive hash. Two forward copies
@@ -308,4 +309,37 @@ Test.@testset "residual error matches for a read and its reverse complement (td-
         [long_read, long_rc]; k_ref = k_win) ==
                Mycelia.Rhizomorph.estimate_residual_error(
         [long_read, long_read]; k_ref = k_win)
+
+    # Noisy reads at realistic scale: reverse-complementing every other read must
+    # not change the estimate. Every window of a reverse-complemented read is the
+    # reverse complement of a window of the original, so canonical counts are
+    # identical and the estimates are equal exactly. A strand-sensitive count
+    # splits each locus across strands and inflates the mixed-strand estimate.
+    mixed_n05 = [
+        isodd(i) ? r :
+        string(BioSequences.reverse_complement(BioSequences.LongDNA{4}(r)))
+        for (i, r) in enumerate(_rk_n05)
+    ]
+    Test.@test mixed_n05 != _rk_n05
+    Test.@test Mycelia.Rhizomorph.estimate_residual_error(mixed_n05) ==
+               Mycelia.Rhizomorph.estimate_residual_error(_rk_n05)
+end
+
+# Canonical counting is DNA-only. The DNA complement maps A<->T and C<->G, which
+# are also amino-acid letters, so canonicalizing a protein read set would merge a
+# window with an unrelated one. A non-DNA read set keeps strand-sensitive counts.
+Test.@testset "residual error stays strand-sensitive for protein reads (td-05hf)" begin
+    protein = "MKALWQ"
+    pseudo_rc = String(reverse(map(
+        Mycelia.Rhizomorph._dna_complement_char, collect(protein))))
+    Test.@test pseudo_rc != protein
+    k = length(protein)
+    Test.@test !Mycelia.Rhizomorph._dynamic_k_is_dna_alphabet([collect(protein)])
+    Test.@test Mycelia.Rhizomorph._dynamic_k_is_dna_alphabet([collect("ACGTN")])
+    # The two unrelated windows stay singletons: residual at the clamp.
+    Test.@test Mycelia.Rhizomorph._kmer_spectrum_residual_error(
+        [protein, pseudo_rc], k, 2) == 0.499
+    # A repeated protein window is still solid.
+    Test.@test Mycelia.Rhizomorph._kmer_spectrum_residual_error(
+        [protein, protein], k, 2) == 0.0
 end
