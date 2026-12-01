@@ -127,7 +127,7 @@ Test.@testset "traversal_min_quality guards (td-zhua)" begin
         # Singleton k-mer reads have no transitions, so contigs may be empty;
         # the guard is that a partial prune does not error or warn.
         Test.@test result !== nothing
-        Test.@test !any(occursin("traversal_min_quality=", w) for w in warnings)
+        Test.@test !any(occursin("traversal_min_quality", w) for w in warnings)
         stats = result === nothing ? Dict{String,Any}() : result.assembly_stats
         Test.@test haskey(stats, "traversal_quality_vertices_before")
         Test.@test haskey(stats, "traversal_quality_mass_before")
@@ -187,7 +187,7 @@ Test.@testset "traversal_min_quality guards (td-zhua)" begin
         end
         Test.@test err === nothing
         Test.@test result !== nothing
-        Test.@test !any(occursin("traversal_min_quality=", w) for w in warnings)
+        Test.@test !any(occursin("traversal_min_quality", w) for w in warnings)
         stats = result === nothing ? Dict{String,Any}() : result.assembly_stats
         if haskey(stats, "traversal_quality_mass_before") &&
            haskey(stats, "traversal_quality_mass_pruned")
@@ -203,6 +203,8 @@ Test.@testset "traversal_min_quality guards (td-zhua)" begin
            haskey(stats, "traversal_quality_pruned_vertices")
             Test.@test stats["traversal_quality_pruned_vertices"] /
                        stats["traversal_quality_vertices_before"] >= 0.5
+        else
+            Test.@test false
         end
     end
 

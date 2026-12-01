@@ -473,7 +473,8 @@ struct AssemblyConfig
     # often just a coverage gate (n >= 2). Set it explicitly for low-coverage
     # data, where demanding multiple observations of every k-mer will prune
     # real sequence. An in-range floor that would empty a non-empty graph is
-    # an error; pruning at least half of the quality-bearing evidence mass warns.
+    # an error. The pruned vertex and evidence-mass shares are reported in
+    # assembly_stats (traversal_quality_* keys); a partial prune does not warn.
     traversal_min_quality::Float64
 
     # How the corrector route picks its RE-ASSEMBLY k (td-yddpr.5). Only consulted
@@ -3197,8 +3198,9 @@ function _qualmer_graph_to_assembly(graph, num_input_sequences::Int, config;
         #   * The share of VERTICES pruned is high on almost every legitimate :quality
         #     run, because error k-mers outnumber genomic k-mers.
         #   * The share of EVIDENCE MASS pruned is bounded below by roughly
-        #     1 - (1 - e)^k for per-base error rate e: with a floor above the error
-        #     bases' Phred, every error-containing k-mer occurrence is pruned. So on
+        #     1 - (1 - e)^k for per-base error rate e when errors are random (not
+        #     recurring): with a floor above the error bases' Phred, every such
+        #     error-containing k-mer occurrence is pruned. So on
         #     noisy long reads or a high k it is high on every legitimate run, and it
         #     stays low when a floor removes a whole low-coverage region while
         #     high-coverage sequence keeps most of the mass.
