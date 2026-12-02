@@ -570,6 +570,7 @@ const _CHECKPOINT_DECISION_REASONS = Dict{String, Symbol}(
         :mixed_frontier_affordable,
         :cleaned_frontier_affordable,
         :frontier_budget_exceeded,
+        :graph_memory_preflight,
     )
 )
 const _CHECKPOINT_FRONTIER_EVALUATED_DECISION_REASONS = Base.Set{Symbol}((
@@ -3906,6 +3907,31 @@ function _indel_graph_memory_telemetry(
     )
 end
 
+"""
+    _indel_graph_memory_preflight_refuses(raw_graph, memory_limit) -> Bool
+
+True when every memory-fit check a frontier schedule could make on `raw_graph`
+(two or four graph variants, in the schedule and in the substitution-decode
+gate) must refuse: the live heap does not prove a two-variant fit, and twice a
+lower bound on the graph already exceeds `memory_limit`
+(`_indel_graph_bytes_prove_overflow`). Under the premise that the graph is part
+of the live heap, no later live-heap reading can admit either, so the outcome of
+the frontier probes cannot change the decision: every window ends on the
+substitution kernel and the substitution-decode gate turns the pass's decode
+off.
+"""
+function _indel_graph_memory_preflight_refuses(
+        raw_graph::MetaGraphsNext.MetaGraph,
+        memory_limit::Union{Nothing, Int},
+)::Bool
+    memory_limit === nothing && return false
+    memory_limit <= 0 && return true
+    _indel_live_heap_proves_fit(2, Int(Base.gc_live_bytes()), memory_limit) &&
+        return false
+    return _indel_graph_bytes_prove_overflow(
+        2, _indel_graph_memory_lower_bound(raw_graph), memory_limit)
+end
+
 function _try_build_correction_weighted_graph(
         graph::MetaGraphsNext.MetaGraph,
         weighted_graph_builder::W,
@@ -3972,6 +3998,36 @@ function _evaluate_indel_frontier_schedule_impl(
             raw_metrics = Dict{Symbol, Any}[],
             cleaned_metrics = Dict{Symbol, Any}[],
             cleanup = Dict{String, Any}(),
+        )
+    end
+
+    # When no memory-fit check can admit (see
+    # `_indel_graph_memory_preflight_refuses`), the probes below cannot change the
+    # decision; on a large graph they cost hours. Return the substitution routing
+    # the probed path ends in, without evaluating any window.
+    if _indel_graph_memory_preflight_refuses(raw_graph, memory_limit)
+        return (
+            graph = raw_graph,
+            raw_weighted_graph = nothing,
+            cleaned_graph = nothing,
+            cleaned_weighted_graph = nothing,
+            window_sources,
+            admitted = false,
+            requested,
+            admitted_windows = 0,
+            rejected_windows = requested,
+            graph_source = :substitution,
+            decision_reason = :graph_memory_preflight,
+            raw_evaluated = 0,
+            cleaned_evaluated = 0,
+            raw_causes,
+            cleaned_causes,
+            raw_work_summary = _indel_frontier_work_summary(raw_works),
+            cleaned_work_summary = _indel_frontier_work_summary(cleaned_works),
+            raw_metrics = Dict{Symbol, Any}[],
+            cleaned_metrics = Dict{Symbol, Any}[],
+            cleanup = _indel_graph_memory_telemetry(
+                raw_graph, 2, memory_limit, "skipped_preflight_memory_limit"),
         )
     end
 

@@ -1411,6 +1411,14 @@ Test.@testset "Frontier cleaning respects projected memory" begin
     graph = Mycelia.Rhizomorph.build_qualmer_graph(
         FASTX.FASTQ.Record[read], k; mode = :singlestrand)
     hard = Set(MetaGraphsNext.labels(graph))
+    # Twice the lower bound fits, so the preflight does not fire; four times
+    # does not, so the cleaning fit refuses after the probes run.
+    lower = Mycelia._indel_graph_memory_lower_bound(graph)
+    cleaning_refused_limit = 2 * lower
+    Test.@test !Mycelia._indel_graph_bytes_prove_overflow(
+        2, lower, cleaning_refused_limit)
+    Test.@test Mycelia._indel_graph_bytes_prove_overflow(
+        4, lower, cleaning_refused_limit)
     decision = Mycelia._evaluate_indel_frontier_schedule(
         FASTX.FASTQ.Record[read],
         graph,
@@ -1420,10 +1428,11 @@ Test.@testset "Frontier cleaning respects projected memory" begin
         indel_classifier_params(),
         :singlestrand;
         work_limit = 0,
-        memory_limit = 1,
+        memory_limit = cleaning_refused_limit,
     )
 
     Test.@test !decision.admitted
+    Test.@test decision.raw_evaluated == decision.requested
     Test.@test decision.decision_reason == :cleaning_memory_limit
     Test.@test decision.cleaned_evaluated == 0
     Test.@test decision.graph_source == :substitution
@@ -2653,4 +2662,80 @@ Test.@testset "Graph-size lower bound refuses an indel memory fit without measur
     # takes the shortcut.
     Test.@test Mycelia._indel_graph_memory_lower_bound(
         indel_frontier_high_degree_graph(4)) == 0
+end
+
+Test.@testset "Memory preflight skips probes only when every fit must refuse" begin
+    k = 7
+    sequence = first(indel_classifier_de_bruijn_sequence(k), 80)
+    reads = FASTX.FASTQ.Record[
+        indel_classifier_fastq("preflight_a", sequence),
+        indel_classifier_fastq("preflight_b", sequence[5:75]),
+    ]
+    graph = Mycelia.Rhizomorph.build_qualmer_graph(reads, k; mode = :doublestrand)
+    hard = Set(MetaGraphsNext.labels(graph))
+    skip = Bool[false, false]
+    lower = Mycelia._indel_graph_memory_lower_bound(graph)
+
+    Test.@test !Mycelia._indel_graph_memory_preflight_refuses(graph, nothing)
+    Test.@test Mycelia._indel_graph_memory_preflight_refuses(graph, 0)
+    Test.@test Mycelia._indel_graph_memory_preflight_refuses(graph, 2 * lower - 1)
+    Test.@test !Mycelia._indel_graph_memory_preflight_refuses(graph, 2 * lower)
+    Test.@test !Mycelia._indel_graph_memory_preflight_refuses(graph, typemax(Int))
+
+    preflight_limit = 2 * lower - 1
+    decision = Mycelia._evaluate_indel_frontier_schedule(
+        reads, graph, k, hard, skip, indel_classifier_params(), :doublestrand;
+        memory_limit = preflight_limit)
+    Test.@test decision.requested > 0
+    Test.@test decision.decision_reason == :graph_memory_preflight
+    Test.@test !decision.admitted
+    Test.@test decision.admitted_windows == 0
+    Test.@test decision.rejected_windows == decision.requested
+    Test.@test decision.raw_evaluated == 0
+    Test.@test decision.cleaned_evaluated == 0
+    Test.@test isempty(decision.raw_metrics)
+    Test.@test decision.graph_source == :substitution
+    Test.@test all(source == :substitution
+                   for sources in values(decision.window_sources)
+                   for source in values(sources))
+    Test.@test decision.cleanup["graph_cleanup_status"] ==
+               "skipped_preflight_memory_limit"
+    Test.@test decision.cleanup["graph_bytes_lower_bound"] == lower
+
+    # Just above the preflight threshold the probes run, and every fit check the
+    # probed path reaches still refuses: all windows end on substitution.
+    probed = Mycelia._evaluate_indel_frontier_schedule(
+        reads, graph, k, hard, skip, indel_classifier_params(), :doublestrand;
+        memory_limit = 2 * lower)
+    Test.@test probed.requested == decision.requested
+    Test.@test probed.raw_evaluated == probed.requested
+    Test.@test !probed.admitted
+    Test.@test probed.decision_reason in
+               (:weighted_graph_memory_limit, :cleaning_memory_limit)
+    Test.@test all(source == :substitution
+                   for sources in values(probed.window_sources)
+                   for source in values(sources))
+
+    # End to end, the pass decodes nothing and returns the reads unchanged, as
+    # the substitution-decode gate does on the probed path.
+    for (limit, reason) in ((preflight_limit, :graph_memory_preflight),
+            (1, :graph_memory_preflight), (2 * lower, probed.decision_reason))
+        telemetry = Dict{Symbol, Any}()
+        result = Mycelia.improve_read_set_likelihood(
+            reads, graph, k;
+            graph_mode = :doublestrand,
+            hard_vertices = hard,
+            windowed_decode = true,
+            indel_params = indel_classifier_params(),
+            indel_schedule = :frontier_budgeted,
+            rung_telemetry = telemetry,
+            memory_limit = limit,
+        )
+        Test.@test [FASTX.sequence(String, r) for r in result[1]] ==
+                   [FASTX.sequence(String, r) for r in reads]
+        Test.@test result[2] == 0
+        Test.@test telemetry[:decision_reason] == reason
+        Test.@test telemetry[:substitution_decode_memory_gated]
+        Test.@test telemetry[:attempted] == 0
+    end
 end
