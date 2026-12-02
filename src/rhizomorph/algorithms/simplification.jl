@@ -1197,7 +1197,72 @@ function _vertex_support(graph::MetaGraphsNext.MetaGraph, vertex)
 end
 
 """
-    _collect_dangling_tip(deadend, in_index, out_index, indeg, outdeg, max_len, ::Type{T}; backward) where {T}
+    _TipAdjacency
+
+In/out neighbor lookups for `clip_error_tips!`, which only reads degrees and the
+single neighbor of a linear vertex. Two forms give the same answers:
+
+- `_IndexedTipAdjacency`: label-keyed neighbor lists built from `edge_labels`
+  (`_build_out_adjacency_index` / `_build_in_adjacency_index`).
+- `_LiveTipAdjacency`: the directed graph's own adjacency lists, read through
+  vertex codes. For a directed `SimpleDiGraph` these equal the indexed lists in
+  content and order: `edge_labels` visits sources in code order and each
+  source's targets in its sorted out-list, so a vertex's indexed out-neighbors
+  are its out-list and its indexed in-neighbors are its sorted in-list. Reading
+  them directly avoids rebuilding two label-keyed indexes every round.
+
+Both are only valid while the graph is not modified; `clip_error_tips!` deletes
+vertices only after each scan.
+"""
+abstract type _TipAdjacency end
+
+struct _IndexedTipAdjacency{T} <: _TipAdjacency
+    out_index::Dict{T, Vector{T}}
+    in_index::Dict{T, Vector{T}}
+end
+
+struct _LiveTipAdjacency{G <: MetaGraphsNext.MetaGraph} <: _TipAdjacency
+    graph::G
+end
+
+function _tip_adjacency(graph::MetaGraphsNext.MetaGraph, ::Type{T}) where {T}
+    Graphs.is_directed(graph) && return _LiveTipAdjacency(graph)
+    return _IndexedTipAdjacency{T}(
+        _build_out_adjacency_index(graph, T),
+        _build_in_adjacency_index(graph, T))
+end
+
+function _indexed_neighbor_count(index::Dict, vertex)::Int
+    neighbors = get(index, vertex, nothing)
+    return neighbors === nothing ? 0 : length(neighbors)
+end
+
+_tip_outdegree(adjacency::_IndexedTipAdjacency, vertex) =
+    _indexed_neighbor_count(adjacency.out_index, vertex)
+_tip_indegree(adjacency::_IndexedTipAdjacency, vertex) =
+    _indexed_neighbor_count(adjacency.in_index, vertex)
+_tip_step_count(adjacency::_IndexedTipAdjacency, vertex, backward::Bool) =
+    backward ? _tip_indegree(adjacency, vertex) : _tip_outdegree(adjacency, vertex)
+_tip_first_step(adjacency::_IndexedTipAdjacency, vertex, backward::Bool) =
+    first((backward ? adjacency.in_index : adjacency.out_index)[vertex])
+
+_live_tip_code(adjacency::_LiveTipAdjacency, vertex) =
+    MetaGraphsNext.code_for(adjacency.graph, vertex)
+_tip_outdegree(adjacency::_LiveTipAdjacency, vertex) =
+    Graphs.outdegree(adjacency.graph.graph, _live_tip_code(adjacency, vertex))
+_tip_indegree(adjacency::_LiveTipAdjacency, vertex) =
+    Graphs.indegree(adjacency.graph.graph, _live_tip_code(adjacency, vertex))
+_tip_step_count(adjacency::_LiveTipAdjacency, vertex, backward::Bool) =
+    backward ? _tip_indegree(adjacency, vertex) : _tip_outdegree(adjacency, vertex)
+function _tip_first_step(adjacency::_LiveTipAdjacency, vertex, backward::Bool)
+    code = _live_tip_code(adjacency, vertex)
+    neighbors = backward ? Graphs.inneighbors(adjacency.graph.graph, code) :
+                Graphs.outneighbors(adjacency.graph.graph, code)
+    return MetaGraphsNext.label_for(adjacency.graph, first(neighbors))
+end
+
+"""
+    _collect_dangling_tip(deadend, adjacency, max_len, ::Type{T}; backward) where {T}
 
 Walk inward from a dead-end vertex, collecting the maximal linear chain until it
 either reaches a branch JUNCTION (the vertex the tip dangles off, whose relevant
@@ -1210,26 +1275,26 @@ NOT included in `vertices`. A chain that reaches the other terminus (a stand-
 alone linear run / genome end) without a junction returns `reached_junction=false`
 and is therefore NEVER clipped — the variation/terminus-preservation guard.
 """
-function _collect_dangling_tip(deadend, in_index, out_index, indeg, outdeg,
+function _collect_dangling_tip(deadend, adjacency::_TipAdjacency,
         max_len::Int, ::Type{T}; backward::Bool) where {T}
     tip = T[deadend]
     cur = deadend
     reached_junction = false
-    step_index = backward ? in_index : out_index
-    # The junction is detected on the vertex's degree on the SIDE we walk toward:
-    # a sink tip dangles off a vertex with out-degree > 1; a source tip off a
-    # vertex with in-degree > 1.
-    branch_degree = backward ? outdeg : indeg
     while length(tip) <= max_len
-        steps = get(step_index, cur, T[])
-        length(steps) == 1 || break            # 0 neighbors => other terminus, no junction
-        nxt = steps[1]
-        if branch_degree(nxt) > 1
+        # 0 neighbors => other terminus, no junction
+        _tip_step_count(adjacency, cur, backward) == 1 || break
+        nxt = _tip_first_step(adjacency, cur, backward)
+        # The junction is detected on the vertex's degree on the SIDE we walk
+        # toward: a sink tip dangles off a vertex with out-degree > 1; a source
+        # tip off a vertex with in-degree > 1.
+        branch_degree = backward ? _tip_outdegree(adjacency, nxt) :
+                        _tip_indegree(adjacency, nxt)
+        if branch_degree > 1
             reached_junction = true             # dangling tip off a real branch junction
             break
         end
         # Continue only through purely linear interior (indeg==1 && outdeg==1).
-        if indeg(nxt) == 1 && outdeg(nxt) == 1
+        if _tip_indegree(adjacency, nxt) == 1 && _tip_outdegree(adjacency, nxt) == 1
             push!(tip, nxt)
             cur = nxt
         else
@@ -1272,24 +1337,19 @@ function clip_error_tips!(graph::MetaGraphsNext.MetaGraph;
         labels = collect(MetaGraphsNext.labels(graph))
         isempty(labels) && break
         T = eltype(labels)
-        out_index = _build_out_adjacency_index(graph, T)
-        in_index = _build_in_adjacency_index(graph, T)
-        outdeg = v -> length(get(out_index, v, T[]))
-        indeg = v -> length(get(in_index, v, T[]))
+        adjacency = _tip_adjacency(graph, T)
 
         to_remove = Set{T}()
         visited = Set{T}()
 
         for v in labels
             (v in visited || v in to_remove) && continue
-            od = outdeg(v)
-            id = indeg(v)
+            od = _tip_outdegree(adjacency, v)
+            id = _tip_indegree(adjacency, v)
             tip = if od == 0 && id >= 1
-                _collect_dangling_tip(v, in_index, out_index, indeg, outdeg,
-                    max_tip_length, T; backward = true)
+                _collect_dangling_tip(v, adjacency, max_tip_length, T; backward = true)
             elseif id == 0 && od >= 1
-                _collect_dangling_tip(v, in_index, out_index, indeg, outdeg,
-                    max_tip_length, T; backward = false)
+                _collect_dangling_tip(v, adjacency, max_tip_length, T; backward = false)
             else
                 nothing
             end
