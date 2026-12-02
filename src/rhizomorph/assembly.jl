@@ -2383,6 +2383,7 @@ function _run_stage1_correction(
             nothing
         end
         substitution_error_rate = _substitution_error_rate(config.sequencing_tech)
+        _twmi_t_corr = Mycelia._twmi_t0()
         result_dict = Mycelia.mycelia_iterative_assemble(
             temp_fastq;
             max_k = max_k,
@@ -2406,6 +2407,8 @@ function _run_stage1_correction(
             output_dir = corrector_output_dir,
             materialize_final_assembly = materialize_corrected_reads
         )
+        Mycelia._twmi_rec!("F_corrector_total", _twmi_t_corr)
+        Mycelia._TWMI_CTX[] = (999, 0)
 
         # mycelia_iterative_assemble is a read CORRECTOR: when requested, its
         # :final_assembly contains corrected READ sequences, not contigs. Disk-backed
@@ -3118,9 +3121,11 @@ function _assemble_qualmer_graph(observations, config)
 
     # Build qualmer graph using Phase 2 quality-aware algorithms
     mode = _graph_mode_symbol(config.graph_mode)
+    _twmi_t = Mycelia._twmi_t0()
     graph = Rhizomorph.build_qualmer_graph(fastq_records, config.k; mode = mode,
         min_count = config.qualmer_prefilter_min_count,
         memory_profile = config.qualmer_memory_profile)
+    Mycelia._twmi_rec!("F_build_qualmer_graph", _twmi_t)
 
     # Contig extraction + AssemblyResult assembly is factored into
     # `_qualmer_graph_to_assembly` so the iterative corrector can REUSE its already-
@@ -3221,9 +3226,13 @@ function _qualmer_graph_to_assembly(graph, num_input_sequences::Int, config;
 
     cleanup_stats = nothing
     if graph_cleanup
+        _twmi_t = Mycelia._twmi_t0()
         graph = deepcopy(graph)
+        Mycelia._twmi_rec!("F_deepcopy", _twmi_t)
+        _twmi_t = Mycelia._twmi_t0()
         cleanup_stats = Rhizomorph.clean_corrector_graph!(
             graph; k = config.k === nothing ? 21 : config.k)
+        Mycelia._twmi_rec!("F_clean", _twmi_t)
         _log_info(config,
             "Graph cleanup (td-969e): $(cleanup_stats["graph_cleanup_vertices_before"]) -> " *
             "$(cleanup_stats["graph_cleanup_vertices_after"]) vertices " *
@@ -3254,6 +3263,7 @@ function _qualmer_graph_to_assembly(graph, num_input_sequences::Int, config;
     # vertex's RC partner visited so the reverse strand is never independently
     # traversed — the same structural dedup the k-mer arm uses via
     # _generate_contigs_probabilistic.
+    _twmi_t_paths = Mycelia._twmi_t0()
     paths = if config.graph_mode == Canonical
         eulerian_paths = Rhizomorph.find_eulerian_paths_next(graph)
         if isempty(eulerian_paths)
@@ -3273,6 +3283,8 @@ function _qualmer_graph_to_assembly(graph, num_input_sequences::Int, config;
             rc_aware = config.dedup_revcomp)]
     end
 
+    Mycelia._twmi_rec!("F_paths", _twmi_t_paths)
+    _twmi_t_recs = Mycelia._twmi_t0()
     # Convert paths to FASTQ records with quality propagation
     contig_records = FASTX.FASTQ.Record[]
     for (i, path) in enumerate(paths)
@@ -3286,6 +3298,7 @@ function _qualmer_graph_to_assembly(graph, num_input_sequences::Int, config;
         end
     end
 
+    Mycelia._twmi_rec!("F_contig_records", _twmi_t_recs)
     # If no paths found, use probabilistic walks on qualmer graph
     if isempty(contig_records)
         _log_info(config, "No quality-aware paths found, using probabilistic walks")

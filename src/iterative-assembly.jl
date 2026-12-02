@@ -19,6 +19,44 @@ Part of the Mycelia bioinformatics package's iterative assembler framework.
 Calculate k-mer sparsity for a given k-mer size.
 Returns fraction of possible k-mers that are NOT observed.
 """
+
+# ---------------------------------------------------------------------------
+# TEMPORARY td-twmi scale instrumentation (phase timers). NOT FOR MERGE.
+# Aggregates (count, seconds, gc_seconds, alloc_GB) per (phase, k, iteration).
+# gc/alloc are process-global deltas, so they are only meaningful for phases
+# that run on one thread with nothing else in flight.
+# ---------------------------------------------------------------------------
+const _TWMI_LOCK = ReentrantLock()
+const _TWMI_CTX = Ref((0, 0))
+const _TWMI_AGG = Dict{Tuple{String, Int, Int}, Vector{Float64}}()
+_twmi_t0() = (time_ns(), Base.gc_time_ns(), Base.gc_bytes())
+function _twmi_add!(name::String, count::Float64, secs::Float64, gcs::Float64, gb::Float64)
+    lock(_TWMI_LOCK) do
+        key = (name, _TWMI_CTX[][1], _TWMI_CTX[][2])
+        acc = get!(() -> zeros(4), _TWMI_AGG, key)
+        acc[1] += count
+        acc[2] += secs
+        acc[3] += gcs
+        acc[4] += gb
+    end
+    return nothing
+end
+function _twmi_rec!(name::String, t0)
+    t1 = _twmi_t0()
+    _twmi_add!(name, 1.0, (t1[1] - t0[1]) / 1e9, (t1[2] - t0[2]) / 1e9,
+        (t1[3] - t0[3]) / 1e9)
+end
+_twmi_count!(name::String, value::Real) = _twmi_add!(name, 1.0, Float64(value), 0.0, 0.0)
+function _twmi_dump(path::String)
+    open(path, "w") do io
+        println(io, "phase\tk\titer\tcount\tseconds\tgc_seconds\talloc_GB")
+        for key in sort!(collect(keys(_TWMI_AGG)); by = x -> (x[2], x[3], x[1]))
+            v = _TWMI_AGG[key]
+            println(io, join((key[1], key[2], key[3], v[1], v[2], v[3], v[4]), '\t'))
+        end
+    end
+end
+
 function calculate_sparsity(reads::Vector{<:FASTX.FASTQ.Record}, k::Int)::Float64
     observed_kmers = Set{String}()
 
@@ -2586,9 +2624,16 @@ function mycelia_iterative_assemble(input_fastq::String;
             if verbose
                 println("Building qualmer graph with k=$k...")
             end
+            _TWMI_CTX[] = (k, iteration)
+            _twmi_count!("n_reads", length(current_reads))
+            _twmi_count!("read_bases", sum(r -> length(FASTX.sequence(r)), current_reads))
+            _twmi_t = _twmi_t0()
             graph = Mycelia.Rhizomorph.build_qualmer_graph(current_reads, k; mode = graph_mode,
                 min_count = qualmer_prefilter_min_count,
                 memory_profile = qualmer_memory_profile)
+            _twmi_rec!("A_build_qualmer_graph", _twmi_t)
+            _twmi_count!("graph_nv", Graphs.nv(graph.graph))
+            _twmi_count!("graph_ne", Graphs.ne(graph.graph))
             num_kmers = length(MetaGraphsNext.labels(graph))
 
             if verbose
@@ -2596,7 +2641,10 @@ function mycelia_iterative_assemble(input_fastq::String;
             end
 
             # Check memory usage
-            if !check_memory_limits(graph, memory_limit)
+            _twmi_t = _twmi_t0()
+            _twmi_ok = check_memory_limits(graph, memory_limit)
+            _twmi_rec!("A_check_memory_limits", _twmi_t)
+            if !_twmi_ok
                 if verbose
                     println("Memory limit reached. Stopping at k=$k")
                 end
@@ -2639,9 +2687,12 @@ function mycelia_iterative_assemble(input_fastq::String;
             # Building the hard-vertex set is pointless when the explicit floor
             # already gates the decode off; the adaptive gate needs it, though, so
             # build it whenever the floor is NOT gating and hard_window is on.
+            _twmi_t = _twmi_t0()
             hard_vertices = (hard_window && !explicit_floor_gated &&
                              graph_mode != :singlestrand) ?
                             _hard_vertex_set(graph, k) : nothing
+            _twmi_rec!("A_hard_vertex_set", _twmi_t)
+            hard_vertices === nothing || _twmi_count!("hard_vertices", length(hard_vertices))
             if hard_window && !explicit_floor_gated && graph_mode == :singlestrand
                 @warn "hard_window gating is not supported for graph_mode=:singlestrand; " *
                       "disabling (decoding all non-solid reads)." graph_mode maxlog = 1
@@ -2667,6 +2718,7 @@ function mycelia_iterative_assemble(input_fastq::String;
             # interval and restores the exact prior state even on error. On
             # :exhaustive, `soft_em` is false, so its task-local scope registers no
             # weights and remains byte-identical even beside a concurrent soft owner.
+            _twmi_t_irsl = _twmi_t0()
             updated_reads = current_reads
             improvements_made = 0
             pass_skip_fraction = 0.0
@@ -2705,6 +2757,7 @@ function mycelia_iterative_assemble(input_fastq::String;
                 rung_telemetry = pass_indel_telemetry,
                 memory_limit = memory_limit,
             )
+            _twmi_rec!("A_improve_read_set_total", _twmi_t_irsl)
             push!(skip_fractions, pass_skip_fraction)
             push!(cheap_correction_counts, pass_cheap_corrections)
             pass_indel_telemetry[:ladder_index] = length(k_progression)
@@ -2724,6 +2777,7 @@ function mycelia_iterative_assemble(input_fastq::String;
 
             # Calculate iteration metrics
             iteration_time = time() - iteration_start
+            _twmi_count!("A_pass_wall", iteration_time)
             improvement_rate = improvements_made / length(current_reads)
 
             iteration_stats = Dict(
@@ -2756,7 +2810,9 @@ function mycelia_iterative_assemble(input_fastq::String;
 
             # Write out complete updated read set to timestamped FASTQ
             output_file = joinpath(output_dir, "reads_k$(k)_iter$(iteration)_$(timestamp).fastq")
+            _twmi_t = _twmi_t0()
             write_fastq(records = updated_reads, filename = output_file)  # Use existing function
+            _twmi_rec!("A_write_fastq", _twmi_t)
 
             if verbose
                 println("Wrote $(length(updated_reads)) reads to $output_file")
@@ -3241,7 +3297,10 @@ function _hard_vertex_set(graph, k::Int)
 
     # (1) Bubble vertices (entry, exit, both alternative interiors) — REAL
     # competing-path ambiguity that a linear cheap-correction cannot resolve.
-    for bubble in Mycelia.Rhizomorph.detect_bubbles_next(graph)
+    _twmi_t = _twmi_t0()
+    _twmi_bubbles = Mycelia.Rhizomorph.detect_bubbles_next(graph)
+    _twmi_rec!("A_hard_detect_bubbles", _twmi_t)
+    for bubble in _twmi_bubbles
         push!(hard, bubble.entry_vertex)
         push!(hard, bubble.exit_vertex)
         for v in bubble.path1
@@ -3772,9 +3831,14 @@ function _indel_graph_variants_fit_memory(
     # copies of the whole live heap fit, the graph fits too, assuming its
     # measured size does not exceed the live heap (see
     # `_indel_live_heap_proves_fit`); skip the walk. Otherwise measure the graph.
-    _indel_live_heap_proves_fit(
-        variants, Int(Base.gc_live_bytes()), memory_limit) && return true
+    _twmi_t = _twmi_t0()
+    if _indel_live_heap_proves_fit(
+        variants, Int(Base.gc_live_bytes()), memory_limit)
+        _twmi_rec!("C_fit_fast", _twmi_t)
+        return true
+    end
     graph_bytes = measure_graph_bytes(raw_graph)
+    _twmi_rec!("C_fit_measured", _twmi_t)
     current_live_bytes = Int(Base.gc_live_bytes())
     current_live_bytes > memory_limit && return false
     additional_bytes = _indel_additional_graph_bytes(graph_bytes, variants)
@@ -3807,7 +3871,10 @@ function _try_build_correction_weighted_graph(
         weighted_graph_builder::W,
 )::Tuple{Any, Bool} where {W}
     try
-        return (weighted_graph_builder(graph), false)
+        _twmi_t = _twmi_t0()
+        _twmi_w = weighted_graph_builder(graph)
+        _twmi_rec!("C_raw_weighted_graph", _twmi_t)
+        return (_twmi_w, false)
     catch exception
         exception isa OutOfMemoryError || rethrow()
         GC.gc(true)
@@ -3830,9 +3897,12 @@ function _evaluate_indel_frontier_schedule_impl(
         clean_graph!::C,
         weighted_graph_builder::W,
 )::NamedTuple where {C, W}
+    _twmi_t = _twmi_t0()
     candidates, read_sequences = _indel_candidate_windows(
         reads, k, hard_vertices, skip_flags, graph_mode)
     requested = length(candidates)
+    _twmi_rec!("C_candidate_windows", _twmi_t)
+    _twmi_count!("candidate_windows", requested)
     window_sources = Dict{Int, Dict{UnitRange{Int}, Symbol}}()
     for (read_index, window) in candidates
         sources = get!(window_sources, read_index, Dict{UnitRange{Int}, Symbol}())
@@ -3872,7 +3942,10 @@ function _evaluate_indel_frontier_schedule_impl(
     end
 
     config = _indel_probe_config(params, graph_mode)
+    _twmi_t = _twmi_t0()
     raw_summary = Mycelia._indel_frontier_graph_summary(raw_graph)
+    _twmi_rec!("C_raw_summary", _twmi_t)
+    _twmi_t_rawprobe = _twmi_t0()
     raw_metrics = Dict{Symbol, Any}[]
     raw_evaluated = 0
     raw_admitted = fill(false, requested)
@@ -3903,6 +3976,9 @@ function _evaluate_indel_frontier_schedule_impl(
         admitted && (window_sources[read_index][window] = :raw)
     end
 
+    _twmi_rec!("C_raw_probes", _twmi_t_rawprobe)
+    _twmi_count!("raw_probe_work_sum", isempty(raw_works) ? 0 : sum(raw_works))
+    _twmi_count!("raw_probe_admitted", count(raw_admitted))
     if all(raw_admitted)
         if !_indel_graph_variants_fit_memory(raw_graph, 2, memory_limit)
             for (read_index, window) in candidates
@@ -4003,16 +4079,26 @@ function _evaluate_indel_frontier_schedule_impl(
     cleaning_status = :not_attempted
     if _indel_graph_variants_fit_memory(raw_graph, 4, memory_limit)
         try
+            _twmi_t = _twmi_t0()
             cleaned_graph = deepcopy(raw_graph)
+            _twmi_rec!("C_deepcopy", _twmi_t)
+            _twmi_t = _twmi_t0()
             cleanup = clean_graph!(cleaned_graph, k)
+            _twmi_rec!("C_clean", _twmi_t)
+            _twmi_count!("cleaned_nv", Graphs.nv(cleaned_graph.graph))
+            _twmi_t_scope = _twmi_t0()
             # Scope cleaned registrations separately inside the raw-graph scope.
             # If cleaning/probing/building throws (including OOM), the nested
             # finally releases every cleaned edge before recovery allocates or GC
             # runs; the outer scope still preserves the raw snapshot exactly.
             Mycelia.Rhizomorph._with_soft_edge_weight_scope(
                 cleaned_graph, prior_soft_weights) do
+                _twmi_rec!("C_cleaned_scope_register", _twmi_t_scope)
+                _twmi_t = _twmi_t0()
                 cleaned_summary =
                     Mycelia._indel_frontier_graph_summary(cleaned_graph)
+                _twmi_rec!("C_cleaned_summary", _twmi_t)
+                _twmi_t_cprobe = _twmi_t0()
                 for (candidate_index, (read_index, window)) in enumerate(candidates)
                     raw_admitted[candidate_index] && continue
                     metric, admitted = _probe_indel_window_metric(
@@ -4042,9 +4128,15 @@ function _evaluate_indel_frontier_schedule_impl(
                     cleaned_admitted[candidate_index] = admitted
                     admitted && (window_sources[read_index][window] = :cleaned)
                 end
+                _twmi_rec!("C_cleaned_probes", _twmi_t_cprobe)
+                _twmi_count!("cleaned_probe_work_sum",
+                    isempty(cleaned_works) ? 0 : sum(cleaned_works))
+                _twmi_count!("cleaned_probe_admitted", count(cleaned_admitted))
                 if any(cleaned_admitted)
+                    _twmi_t = _twmi_t0()
                     cleaned_weighted_graph =
                         weighted_graph_builder(cleaned_graph)
+                    _twmi_rec!("C_cleaned_weighted_graph", _twmi_t)
                 end
             end
             cleaning_status = :complete
@@ -4124,7 +4216,9 @@ function _evaluate_indel_frontier_schedule_impl(
         # retained by the eventual decision.
         cleaned_graph = nothing
         cleaned_weighted_graph = nothing
+        _twmi_t = _twmi_t0()
         GC.gc(true)
+        _twmi_rec!("C_gc_release", _twmi_t)
     end
 
     admitted_mask = raw_admitted .| cleaned_admitted
@@ -4630,6 +4724,7 @@ function improve_read_likelihood_windowed_detail(read::FASTX.FASTQ.Record, graph
                                soft_weights_sink === nothing) ?
                               nothing :
                               Mycelia.Rhizomorph.SoftEdgeWeightAccumulator()
+        _twmi_tw = time_ns()
         decoded_sub,
         improved = read_improver(
             sub_read, window_graph, k; graph_mode = graph_mode,
@@ -4638,6 +4733,9 @@ function improve_read_likelihood_windowed_detail(read::FASTX.FASTQ.Record, graph
             calibrated_gap_threshold = calibrated_gap_threshold,
             indel_params = window_indel_params,
             substitution_error_rate = substitution_error_rate)
+        _twmi_add!(window_indel_params === nothing ? "D_window_decode_subst_threadsec" :
+                   "D_window_decode_indel_threadsec", 1.0,
+            (time_ns() - _twmi_tw) / 1e9, 0.0, 0.0)
         if !improved
             # A valid no-change decode still contributes E-step responsibilities.
             # Lower layers publish into this staged accumulator only after every
@@ -5253,7 +5351,10 @@ function _improve_read_set_likelihood_impl(
     # Classify k-mers once if EITHER the skip-solid gate OR the Stage 0 cheap
     # corrector needs the solid set. Compute once, share both consumers.
     need_solid = (skip_solid || cheap_correct) && graph_mode != :singlestrand
+    _twmi_t_impl = _twmi_t0()
+    _twmi_t = _twmi_t0()
     solid_kmers = need_solid ? _solid_kmer_set(graph) : nothing
+    _twmi_rec!("B_solid_kmer_set", _twmi_t)
 
     # Stage 0 CHEAP correction (td-bjnt): fix simple single-substitution errors
     # with a linear k-mer-spectrum scan BEFORE any gating/decode, so graph Viterbi
@@ -5264,9 +5365,11 @@ function _improve_read_set_likelihood_impl(
     cheap_corrections = 0
     work_reads = reads
     if cheap_correct && graph_mode != :singlestrand && solid_kmers !== nothing
+        _twmi_t = _twmi_t0()
         work_reads,
         cheap_corrections = _stage0_cheap_correct(reads, k, solid_kmers;
             graph_mode = graph_mode)
+        _twmi_rec!("B_stage0_cheap_correct", _twmi_t)
         improvements_made += cheap_corrections
         if verbose && cheap_corrections > 0
             println("  Stage 0 cheap correction: fixed $cheap_corrections base(s) " *
@@ -5303,9 +5406,11 @@ function _improve_read_set_likelihood_impl(
     _frozen_read_at = i -> skip_frozen_reads && freeze_streaks !== nothing &&
                            freeze_streaks[i] >= freeze_streak_threshold
     base_skip_flags = Vector{Bool}(undef, total_reads)
+    _twmi_t = _twmi_t0()
     @inbounds for i in 1:total_reads
         base_skip_flags[i] = _gate_skip(work_reads[i]) || _frozen_read_at(i)
     end
+    _twmi_rec!("B_skip_flags", _twmi_t)
     natural_decode_fraction = total_reads > 0 ?
                               count(!, base_skip_flags) / total_reads : 0.0
 
@@ -5354,6 +5459,7 @@ function _improve_read_set_likelihood_impl(
         indel_admitted = false
         pass_indel_telemetry[:decision_reason] = :bounded_windows_unavailable
     else
+        _twmi_t = _twmi_t0()
         decision = _evaluate_indel_frontier_schedule(
             work_reads, graph, k, hard_vertices, base_skip_flags,
             indel_params, graph_mode;
@@ -5361,6 +5467,9 @@ function _improve_read_set_likelihood_impl(
             memory_limit = memory_limit,
             weighted_graph_builder = weighted_graph_builder,
         )
+        _twmi_rec!("B_schedule_total", _twmi_t)
+        _twmi_count!("sched_admitted_windows", decision.admitted_windows)
+        _twmi_count!("sched_rejected_windows", decision.rejected_windows)
         pass_indel_telemetry[:requested] = decision.requested
         pass_indel_telemetry[:admitted] = decision.admitted
         pass_indel_telemetry[:admitted_windows] = decision.admitted_windows
@@ -5482,7 +5591,10 @@ function _improve_read_set_likelihood_impl(
         nothing
     elseif scheduled_weighted_graph === nothing
         try
-            weighted_graph_builder(decode_graph)
+            _twmi_t = _twmi_t0()
+            _twmi_w = weighted_graph_builder(decode_graph)
+            _twmi_rec!("B_pass_weighted_graph", _twmi_t)
+            _twmi_w
         catch exception
             if indel_schedule != :frontier_budgeted ||
                !(exception isa OutOfMemoryError)
@@ -5552,6 +5664,7 @@ function _improve_read_set_likelihood_impl(
                           Vector{
                               Vector{Mycelia.Rhizomorph.SoftEdgeWeightAccumulator}}(
                               undef, length(batch_reads))
+            _twmi_t = _twmi_t0()
             Threads.@threads for i in eachindex(batch_reads)
                 Mycelia.Rhizomorph._with_soft_edge_weight_snapshot(
                     parallel_soft_edge_weight_snapshot,
@@ -5608,6 +5721,7 @@ function _improve_read_set_likelihood_impl(
                     end
                 end
             end
+            _twmi_rec!("B_decode_loop_wall", _twmi_t)
             skipped_reads += count(skip_flags)
 
             # Collect results
@@ -5660,6 +5774,7 @@ function _improve_read_set_likelihood_impl(
             # accumulator flat in ascending read×window order — identical summation
             # order to the serial path, so weights are bit-identical despite float
             # non-associativity.
+            _twmi_t = _twmi_t0()
             if soft_weights !== nothing
                 for i in eachindex(batch_reads)
                     isassigned(batch_local, i) || continue   # skipped reads
@@ -5668,6 +5783,7 @@ function _improve_read_set_likelihood_impl(
                     end
                 end
             end
+            _twmi_rec!("B_soft_fold", _twmi_t)
         else
             # Sequential processing (soft-EM in this serial branch accumulates
             # per-read into `soft_weights` inside improve_read_likelihood; the
@@ -5882,6 +5998,7 @@ function _improve_read_set_likelihood_impl(
     _validate_indel_telemetry_counters(
         pass_indel_telemetry; context = "live indel telemetry")
 
+    _twmi_rec!("B_impl_total", _twmi_t_impl)
     return updated_reads, improvements_made, skip_fraction, cheap_corrections,
     low_k_decode_gated
 end

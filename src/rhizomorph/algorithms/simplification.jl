@@ -1360,8 +1360,11 @@ function collapse_error_bubbles!(graph::MetaGraphsNext.MetaGraph;
         min_bubble_length::Int = 2,
         max_bubble_length::Int = 100)
     isempty(collect(MetaGraphsNext.labels(graph))) && return (; collapsed = 0)
+    _twmi_t = Mycelia._twmi_t0()
     bubbles = detect_bubbles_next(graph;
         min_bubble_length = min_bubble_length, max_bubble_length = max_bubble_length)
+    Mycelia._twmi_rec!("E_detect_bubbles", _twmi_t)
+    Mycelia._twmi_count!("E_bubbles_found", length(bubbles))
     collapsed = 0
     for bubble in bubbles
         # A prior collapse may have already removed this bubble's boundary.
@@ -1662,13 +1665,17 @@ function clean_corrector_graph!(graph::MetaGraphsNext.MetaGraph;
         round_tips = 0
         round_bubbles = 0
         if clip_tips
+            _twmi_t = Mycelia._twmi_t0()
             r = clip_error_tips!(graph; max_tip_length = tip_max_length,
                 max_tip_support = max_tip_support, max_rounds = max_rounds)
+            Mycelia._twmi_rec!("E_clip_error_tips", _twmi_t)
             round_tips += r.removed
         end
         if collapse_bubbles
+            _twmi_t = Mycelia._twmi_t0()
             r = collapse_error_bubbles!(graph; max_error_support = max_error_support,
                 min_real_support = min_real_support, max_bubble_length = max_bubble_length)
+            Mycelia._twmi_rec!("E_collapse_error_bubbles", _twmi_t)
             round_bubbles += r.collapsed
         end
         tips_removed += round_tips
@@ -1683,12 +1690,14 @@ function clean_corrector_graph!(graph::MetaGraphsNext.MetaGraph;
     # always retained; only small, uniformly-low-coverage islands that share no
     # real k-mer content are removed (td-byva / td-h6w9).
     if prune_components
+        _twmi_t = Mycelia._twmi_t0()
         r = prune_disconnected_error_components!(graph; k = k,
             max_component_length = max_component_length,
             max_component_support = max_component_support,
             min_real_support = min_real_support)
         components_pruned += r.components_pruned
         component_vertices_removed += r.removed
+        Mycelia._twmi_rec!("E_prune_components", _twmi_t)
     end
 
     return Dict{String, Any}(
