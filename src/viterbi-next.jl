@@ -1723,6 +1723,282 @@ struct _IndelFrontierSuccessorIndex{V}
     outgoing::Dict{V, Vector{_IndelFrontierIndexedEdge{V}}}
 end
 
+"""
+    _IndelFrontierCellSet{C}
+
+A hash set of frontier cells for `_probe_indel_frontier` whose storage can be
+reused, so a probe does not allocate fresh tables for every read column.
+
+It reproduces `Base.Set{C}` on Julia 1.10 exactly: the same hash index and
+7-bit short hash, linear probing, `maxprobe` bookkeeping, tombstones, growth
+thresholds and rehash order. A set reset by `_reset_indel_frontier_set!` behaves
+like a newly constructed `Set{C}()`, so after the same sequence of `push!` and
+`filter!` calls it iterates its cells in the same order. The probe's early exit
+on `work_limit` reports `edge_expansions` as counted up to the cell that crossed
+the limit, so that order is part of its output.
+
+Only the operations the probe uses are provided: `push!`, `filter!`,
+iteration, `length` and `isempty`. Storage beyond the logical table size is
+retained across resets; `spare_slots`/`spare_keys` are the rehash target and
+are swapped with the live table after each rehash.
+"""
+mutable struct _IndelFrontierCellSet{C}
+    slots::Vector{UInt8}
+    keys::Vector{C}
+    spare_slots::Vector{UInt8}
+    spare_keys::Vector{C}
+    table_size::Int
+    count::Int
+    ndel::Int
+    idxfloor::Int
+    maxprobe::Int
+end
+
+function _IndelFrontierCellSet{C}() where {C}
+    set = _IndelFrontierCellSet{C}(
+        UInt8[], C[], UInt8[], C[], 0, 0, 0, 1, 0)
+    return _reset_indel_frontier_set!(set)
+end
+
+# `Base._tablesz` on Julia 1.10.
+function _indel_frontier_table_size(requested::Int)::Int
+    requested < 16 && return 16
+    return 1 << (8 * sizeof(Int) - leading_zeros(requested - 1))
+end
+
+# `Base.hashindex` on Julia 1.10: optimal slot and 7-bit short hash.
+@inline function _indel_frontier_hash_index(key, table_size::Int)::Tuple{Int, UInt8}
+    hsh = hash(key)::UInt
+    index = ((hsh % Int) & (table_size - 1)) + 1
+    short_hash = (hsh >> (8 * sizeof(UInt) - 7)) % UInt8 | 0x80
+    return index, short_hash
+end
+
+function _ensure_indel_frontier_capacity!(
+        slots::Vector{UInt8},
+        keys::Vector,
+        table_size::Int,
+)::Nothing
+    length(slots) < table_size && resize!(slots, table_size)
+    length(keys) < table_size && resize!(keys, table_size)
+    fill!(view(slots, 1:table_size), 0x00)
+    return nothing
+end
+
+"""
+    _reset_indel_frontier_set!(set) -> set
+
+Empty `set` into the state of a newly constructed `Set{C}()` (16 slots), keeping
+its storage.
+"""
+function _reset_indel_frontier_set!(set::_IndelFrontierCellSet)::_IndelFrontierCellSet
+    _ensure_indel_frontier_capacity!(set.slots, set.keys, 16)
+    set.table_size = 16
+    set.count = 0
+    set.ndel = 0
+    set.idxfloor = 1
+    set.maxprobe = 0
+    return set
+end
+
+# `Base.rehash!(::Dict, newsz)` on Julia 1.10.
+function _rehash_indel_frontier_set!(
+        set::_IndelFrontierCellSet,
+        requested_size::Int,
+)::Nothing
+    old_slots = set.slots
+    old_keys = set.keys
+    old_size = set.table_size
+    new_size = _indel_frontier_table_size(requested_size)
+    set.idxfloor = 1
+    if set.count == 0
+        _ensure_indel_frontier_capacity!(old_slots, old_keys, new_size)
+        set.table_size = new_size
+        set.ndel = 0
+        set.maxprobe = 0
+        return nothing
+    end
+    new_slots = set.spare_slots
+    new_keys = set.spare_keys
+    _ensure_indel_frontier_capacity!(new_slots, new_keys, new_size)
+    count = 0
+    maxprobe = 0
+    @inbounds for i in 1:old_size
+        slot = old_slots[i]
+        (slot & 0x80) != 0 || continue
+        key = old_keys[i]
+        index, _ = _indel_frontier_hash_index(key, new_size)
+        index0 = index
+        while new_slots[index] != 0x00
+            index = (index & (new_size - 1)) + 1
+        end
+        probe = (index - index0) & (new_size - 1)
+        probe > maxprobe && (maxprobe = probe)
+        new_slots[index] = slot
+        new_keys[index] = key
+        count += 1
+    end
+    set.slots = new_slots
+    set.keys = new_keys
+    set.spare_slots = old_slots
+    set.spare_keys = old_keys
+    set.table_size = new_size
+    set.count = count
+    set.ndel = 0
+    set.maxprobe = maxprobe
+    return nothing
+end
+
+# `Base.ht_keyindex2_shorthash!` on Julia 1.10: the slot holding `key`, or the
+# negated slot it would be inserted at.
+function _indel_frontier_set_keyindex!(
+        set::_IndelFrontierCellSet{C},
+        key::C,
+)::Tuple{Int, UInt8} where {C}
+    while true
+        table_size = set.table_size
+        slots = set.slots
+        keys = set.keys
+        iter = 0
+        maxprobe = set.maxprobe
+        index, short_hash = _indel_frontier_hash_index(key, table_size)
+        avail = 0
+        @inbounds while true
+            slot = slots[index]
+            if slot == 0x00
+                return (avail < 0 ? avail : -index), short_hash
+            end
+            if slot == 0x7f
+                avail == 0 && (avail = -index)
+            elseif slot == short_hash
+                existing = keys[index]
+                (key === existing || isequal(key, existing)) &&
+                    return index, short_hash
+            end
+            index = (index & (table_size - 1)) + 1
+            iter += 1
+            iter > maxprobe && break
+        end
+        avail < 0 && return avail, short_hash
+        maxallowed = max(16, table_size >> 6)
+        @inbounds while iter < maxallowed
+            if (slots[index] & 0x80) == 0
+                set.maxprobe = iter
+                return -index, short_hash
+            end
+            index = (index & (table_size - 1)) + 1
+            iter += 1
+        end
+        _rehash_indel_frontier_set!(
+            set, set.count > 64000 ? table_size * 2 : table_size * 4)
+    end
+end
+
+# `push!(::Set, x)` (`setindex!` + `_setindex!`) on Julia 1.10.
+function Base.push!(
+        set::_IndelFrontierCellSet{C},
+        key::C,
+)::_IndelFrontierCellSet{C} where {C}
+    index, short_hash = _indel_frontier_set_keyindex!(set, key)
+    index > 0 && return set
+    index = -index
+    @inbounds begin
+        set.ndel -= set.slots[index] == 0x7f
+        set.slots[index] = short_hash
+        set.keys[index] = key
+    end
+    set.count += 1
+    index < set.idxfloor && (set.idxfloor = index)
+    if (set.count + set.ndel) * 3 > set.table_size * 2
+        _rehash_indel_frontier_set!(
+            set, set.count > 64000 ? set.count * 2 : set.count * 4)
+    end
+    return set
+end
+
+# `_delete!(::Dict, index)` on Julia 1.10, including tombstone cleanup.
+function _delete_indel_frontier_slot!(
+        set::_IndelFrontierCellSet,
+        index::Int,
+)::Nothing
+    slots = set.slots
+    table_size = set.table_size
+    ndel = 1
+    @inbounds begin
+        next_index = (index & (table_size - 1)) + 1
+        if slots[next_index] == 0x00
+            while true
+                ndel -= 1
+                slots[index] = 0x00
+                index = ((index - 2) & (table_size - 1)) + 1
+                slots[index] == 0x7f || break
+            end
+        else
+            slots[index] = 0x7f
+        end
+    end
+    set.ndel += ndel
+    set.count -= 1
+    return nothing
+end
+
+# `filter!(f, ::Set)` on Julia 1.10: visit cells in iteration order and delete
+# each one `keep` rejects.
+function Base.filter!(
+        keep,
+        set::_IndelFrontierCellSet,
+)::_IndelFrontierCellSet
+    index = set.idxfloor
+    @inbounds while index <= set.table_size
+        if (set.slots[index] & 0x80) != 0 && !keep(set.keys[index])
+            _delete_indel_frontier_slot!(set, index)
+        end
+        index += 1
+    end
+    return set
+end
+
+Base.length(set::_IndelFrontierCellSet) = set.count
+Base.isempty(set::_IndelFrontierCellSet) = set.count == 0
+Base.eltype(::Type{_IndelFrontierCellSet{C}}) where {C} = C
+
+function Base.iterate(set::_IndelFrontierCellSet, index::Int = set.idxfloor)
+    @inbounds while index <= set.table_size
+        (set.slots[index] & 0x80) != 0 && return set.keys[index], index + 1
+        index += 1
+    end
+    return nothing
+end
+
+"""
+    _IndelFrontierSetPool{C}
+
+Free list of `_IndelFrontierCellSet`s for one probe. `_acquire_indel_frontier_set!`
+returns a set reset to the newly-constructed state; a set must not be used after
+it is passed to `_release_indel_frontier_set!`.
+"""
+struct _IndelFrontierSetPool{C}
+    free::Vector{_IndelFrontierCellSet{C}}
+end
+
+_IndelFrontierSetPool{C}() where {C} =
+    _IndelFrontierSetPool{C}(_IndelFrontierCellSet{C}[])
+
+function _acquire_indel_frontier_set!(
+        pool::_IndelFrontierSetPool{C},
+)::_IndelFrontierCellSet{C} where {C}
+    isempty(pool.free) && return _IndelFrontierCellSet{C}()
+    return _reset_indel_frontier_set!(pop!(pool.free))
+end
+
+function _release_indel_frontier_set!(
+        pool::_IndelFrontierSetPool{C},
+        set::_IndelFrontierCellSet{C},
+)::Nothing where {C}
+    push!(pool.free, set)
+    return nothing
+end
+
 function _saturating_indel_frontier_add(lhs::Int, rhs::Int)::Int
     rhs <= typemax(Int) - lhs && return lhs + rhs
     return typemax(Int)
@@ -2153,7 +2429,10 @@ function _probe_indel_frontier(
     # Raw corrector graphs carry orientation in evidence rather than mandatory
     # `src_strand`/`dst_strand` fields. Resolve every evidence-backed outgoing
     # orientation without consulting its weight or likelihood.
-    match_frontier = Set{Cell}()
+    # Reusable cell sets (see `_IndelFrontierCellSet`): same iteration order as
+    # fresh `Set{Cell}()`s without allocating new tables for every column.
+    frontier_pool = _IndelFrontierSetPool{Cell}()
+    match_frontier = _acquire_indel_frontier_set!(frontier_pool)
     for start_strand in _indel_frontier_start_strands(
             successor_index, start_vertex, strand_mode, config.start_strand)
         push!(match_frontier, Cell(start_vertex, start_strand, :M, 0, 0))
@@ -2234,12 +2513,12 @@ function _probe_indel_frontier(
     # Initial read column: seed M at the anchored observation, then perform the
     # same bounded within-column deletion relaxation as the scored kernel. There
     # is intentionally no leading insertion state.
-    deletion_frontier = Set{Cell}()
+    deletion_frontier = _acquire_indel_frontier_set!(frontier_pool)
     deletion_hop = match_frontier
     if deletion_open
         for hop in 1:config.deletion_max_run
             hop > 1 && !deletion_extend && break
-            next_deletions = Set{Cell}()
+            next_deletions = _acquire_indel_frontier_set!(frontier_pool)
             for cell in deletion_hop
                 successor_limit = _indel_frontier_successor_limit(
                     work_limit, frontier_area, edge_expansions)
@@ -2275,10 +2554,14 @@ function _probe_indel_frontier(
                     push!(deletion_frontier, next_cell)
                 end
             end
+            deletion_hop === match_frontier ||
+                _release_indel_frontier_set!(frontier_pool, deletion_hop)
             deletion_hop = next_deletions
             isempty(deletion_hop) && break
         end
     end
+    deletion_hop === match_frontier ||
+        _release_indel_frontier_set!(frontier_pool, deletion_hop)
 
     # Apply the same net-gap band used by subsequent columns after the initial
     # within-column deletion relaxation. In particular, a zero-width band must
@@ -2289,7 +2572,7 @@ function _probe_indel_frontier(
         filter!(cell -> abs(cell.net_gap) <= band, deletion_frontier)
     end
 
-    insertion_frontier = Set{Cell}()
+    insertion_frontier = _acquire_indel_frontier_set!(frontier_pool)
     layer_size = length(match_frontier) + length(deletion_frontier)
     frontier_area = _saturating_indel_frontier_add(frontier_area, layer_size)
     peak_frontier = max(peak_frontier, layer_size)
@@ -2302,9 +2585,9 @@ function _probe_indel_frontier(
     end
 
     for read_index in 2:window_length
-        new_match = Set{Cell}()
-        new_insertion = Set{Cell}()
-        new_deletion = Set{Cell}()
+        new_match = _acquire_indel_frontier_set!(frontier_pool)
+        new_insertion = _acquire_indel_frontier_set!(frontier_pool)
+        new_deletion = _acquire_indel_frontier_set!(frontier_pool)
 
         # M consumes one observed unit and advances one graph transition from any
         # prior phase. The topology probe does not inspect the observed emission.
@@ -2366,7 +2649,7 @@ function _probe_indel_frontier(
         if deletion_open
             for hop in 1:config.deletion_max_run
                 hop > 1 && !deletion_extend && break
-                next_deletions = Set{Cell}()
+                next_deletions = _acquire_indel_frontier_set!(frontier_pool)
                 for cell in deletion_hop
                     successor_limit = _indel_frontier_successor_limit(
                         work_limit, frontier_area, edge_expansions)
@@ -2402,10 +2685,14 @@ function _probe_indel_frontier(
                         push!(new_deletion, next_cell)
                     end
                 end
+                deletion_hop === new_match ||
+                    _release_indel_frontier_set!(frontier_pool, deletion_hop)
                 deletion_hop = next_deletions
                 isempty(deletion_hop) && break
             end
         end
+        deletion_hop === new_match ||
+            _release_indel_frontier_set!(frontier_pool, deletion_hop)
 
         # The scored kernel applies its net-gap band after within-column deletion
         # relaxation. Preserve that ordering here.
@@ -2422,6 +2709,9 @@ function _probe_indel_frontier(
                 peak_frontier, completed_columns, :frontier_exhausted)
         end
 
+        _release_indel_frontier_set!(frontier_pool, match_frontier)
+        _release_indel_frontier_set!(frontier_pool, insertion_frontier)
+        _release_indel_frontier_set!(frontier_pool, deletion_frontier)
         match_frontier = new_match
         insertion_frontier = new_insertion
         deletion_frontier = new_deletion

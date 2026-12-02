@@ -9,6 +9,7 @@ import Graphs
 import Kmers
 import MetaGraphsNext
 import Mycelia
+import StableRNGs
 import Test
 
 const INDEL_FRONTIER_TASK_WAIT_SECONDS = 5.0
@@ -2553,5 +2554,107 @@ Test.@testset "Indel frontier probe metrics on a branching graph match master" b
         Test.@test metrics.peak_frontier == peak
         Test.@test metrics.completed_columns == columns
         Test.@test metrics.frontier_work == work
+    end
+end
+
+# A key type whose hashes collide heavily, so long probe chains reach the
+# maximum-probe rehash path in `Base.Dict`.
+struct IndelFrontierCollidingKey
+    value::Int
+end
+Base.hash(key::IndelFrontierCollidingKey, seed::UInt) = hash(key.value % 7, seed)
+
+# Apply the same pushes and filters to a `Base.Set` and to a reset
+# `_IndelFrontierCellSet`, and record whether they iterate in the same order
+# after every step.
+function indel_frontier_set_trace_matches(
+        set::Mycelia._IndelFrontierCellSet{K},
+        batches::Vector{Vector{K}},
+        keep,
+)::Bool where {K}
+    reference = Set{K}()
+    Mycelia._reset_indel_frontier_set!(set)
+    matches = true
+    for (batch_index, batch) in enumerate(batches)
+        for key in batch
+            push!(reference, key)
+            push!(set, key)
+        end
+        matches &= collect(reference) == collect(set)
+        matches &= length(reference) == length(set)
+        matches &= isempty(reference) == isempty(set)
+        if isodd(batch_index)
+            filter!(keep, reference)
+            filter!(keep, set)
+            matches &= collect(reference) == collect(set)
+            matches &= length(reference) == length(set)
+        end
+    end
+    return matches
+end
+
+Test.@testset "Frontier cell set iterates in Base.Set order" begin
+    rng = StableRNGs.StableRNG(20261202)
+
+    Test.@testset "integer keys with duplicates, filters and reuse" begin
+        set = Mycelia._IndelFrontierCellSet{Int}()
+        for trial in 1:40
+            batches = [rand(rng, 1:5_000, rand(rng, 0:400)) for _ in 1:6]
+            threshold = rand(rng, 1:5_000)
+            Test.@test indel_frontier_set_trace_matches(
+                set, batches, key -> key < threshold || iseven(key))
+        end
+    end
+
+    Test.@testset "growth past 64000 entries" begin
+        set = Mycelia._IndelFrontierCellSet{Int}()
+        batches = [collect(1:70_000), rand(rng, 1:200_000, 30_000)]
+        Test.@test indel_frontier_set_trace_matches(
+            set, batches, key -> key % 3 != 0)
+    end
+
+    Test.@testset "colliding hashes reach the probe-limit rehash" begin
+        set = Mycelia._IndelFrontierCellSet{IndelFrontierCollidingKey}()
+        for _ in 1:10
+            batches = [
+                IndelFrontierCollidingKey.(rand(rng, 1:600, rand(rng, 1:300)))
+                for _ in 1:4
+            ]
+            Test.@test indel_frontier_set_trace_matches(
+                set, batches, key -> key.value % 5 != 0)
+        end
+    end
+
+    Test.@testset "frontier cells" begin
+        Cell = Mycelia._IndelFrontierCell{Kmers.DNAKmer{5}}
+        kmers = [Kmers.DNAKmer{5}(BioSequences.randdnaseq(rng, 5)) for _ in 1:300]
+        phases = (:M, :I, :D)
+        strands = (Mycelia.Rhizomorph.Forward, Mycelia.Rhizomorph.Reverse)
+        random_cell() = Cell(rand(rng, kmers), rand(rng, strands),
+            rand(rng, phases), rand(rng, -3:3), rand(rng, 0:2))
+        set = Mycelia._IndelFrontierCellSet{Cell}()
+        for _ in 1:20
+            batches = [[random_cell() for _ in 1:rand(rng, 0:800)] for _ in 1:5]
+            Test.@test indel_frontier_set_trace_matches(
+                set, batches, cell -> abs(cell.net_gap) <= 2)
+        end
+    end
+
+    Test.@testset "pool hands out reset sets" begin
+        pool = Mycelia._IndelFrontierSetPool{Int}()
+        first_set = Mycelia._acquire_indel_frontier_set!(pool)
+        for key in 1:1_000
+            push!(first_set, key)
+        end
+        Mycelia._release_indel_frontier_set!(pool, first_set)
+        reused = Mycelia._acquire_indel_frontier_set!(pool)
+        Test.@test reused === first_set
+        Test.@test isempty(reused)
+        Test.@test collect(reused) == Int[]
+        for key in (17, 3, 99, 3)
+            push!(reused, key)
+        end
+        reference = Set{Int}([17, 3, 99, 3])
+        Test.@test collect(reused) == collect(reference)
     end
 end
