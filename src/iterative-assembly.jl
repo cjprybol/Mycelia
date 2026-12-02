@@ -3710,6 +3710,50 @@ function _clean_indel_frontier_graph!(
     return Mycelia.Rhizomorph.clean_corrector_graph!(graph; k = k)
 end
 
+"""
+    _copy_corrector_graph_topology(graph) -> MetaGraphsNext.MetaGraph
+
+Copy `graph` for the indel schedule's cleaned rescue variant: the topology and
+label tables are new, while vertex and edge data objects are shared with
+`graph`.
+
+The copy is built the way `deepcopy(graph)` builds its tables on Julia 1.10, so
+it has the same vertex codes and iterates labels, edge labels and both data
+tables in the same order as `deepcopy(graph)` would: the adjacency lists and the
+code-to-label table are deep-copied, and each label-keyed table is rebuilt by
+inserting the original's entries, in iteration order, into an empty table (what
+`deepcopy` does for a `Dict` whose entries are not bits types).
+
+Sharing the data objects is equivalent to copying them here because nothing
+that uses the cleaned variant writes to them: `clean_corrector_graph!` only
+deletes vertices and edges, and the probes, the weighted-graph build and the
+decode only read evidence. Soft-EM weights are looked up by edge-object
+identity; a shared edge receives the same registered weight from the cleaned
+scope as from the raw scope, since both are computed from the same accumulator,
+labels and evidence.
+"""
+function _copy_corrector_graph_topology(
+        graph::MetaGraphsNext.MetaGraph,
+)::MetaGraphsNext.MetaGraph
+    vertex_properties = empty(graph.vertex_properties)
+    for (label, properties) in graph.vertex_properties
+        vertex_properties[label] = properties
+    end
+    edge_data = empty(graph.edge_data)
+    for (edge, data) in graph.edge_data
+        edge_data[edge] = data
+    end
+    return typeof(graph)(
+        deepcopy(graph.graph),
+        deepcopy(graph.vertex_labels),
+        vertex_properties,
+        edge_data,
+        deepcopy(graph.graph_data),
+        deepcopy(graph.weight_function),
+        deepcopy(graph.default_weight),
+    )
+end
+
 function _indel_graph_memory_bytes(
         raw_graph::MetaGraphsNext.MetaGraph,
 )::Int
@@ -4003,7 +4047,7 @@ function _evaluate_indel_frontier_schedule_impl(
     cleaning_status = :not_attempted
     if _indel_graph_variants_fit_memory(raw_graph, 4, memory_limit)
         try
-            cleaned_graph = deepcopy(raw_graph)
+            cleaned_graph = _copy_corrector_graph_topology(raw_graph)
             cleanup = clean_graph!(cleaned_graph, k)
             # Scope cleaned registrations separately inside the raw-graph scope.
             # If cleaning/probing/building throws (including OOM), the nested

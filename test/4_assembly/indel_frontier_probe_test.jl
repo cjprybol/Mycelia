@@ -2658,3 +2658,89 @@ Test.@testset "Frontier cell set iterates in Base.Set order" begin
         Test.@test collect(reused) == collect(reference)
     end
 end
+
+# Reads with substitution errors over a random genome, so the corrector graph
+# carries tips and bubbles for cleaning to remove.
+function indel_topology_copy_fixture(rng)
+    genome = BioSequences.randdnaseq(rng, 400)
+    records = FASTX.FASTQ.Record[]
+    for read_index in 1:40
+        start = rand(rng, 1:250)
+        read = collect(String(genome[start:(start + 149)]))
+        for position in eachindex(read)
+            if rand(rng) < 0.02
+                read[position] = rand(rng, setdiff(collect("ACGT"), [read[position]]))
+            end
+        end
+        sequence = String(read)
+        push!(records, FASTX.FASTQ.Record(
+            "read_$(read_index)", sequence, repeat("I", length(sequence))))
+    end
+    return Mycelia.Rhizomorph.build_qualmer_graph(records, 11; mode = :doublestrand)
+end
+
+function indel_graph_layout(graph)
+    return (
+        labels = collect(MetaGraphsNext.labels(graph)),
+        edge_labels = collect(MetaGraphsNext.edge_labels(graph)),
+        vertex_keys = collect(keys(graph.vertex_properties)),
+        vertex_codes = [first(value) for value in values(graph.vertex_properties)],
+        edge_keys = collect(keys(graph.edge_data)),
+        code_labels = collect(graph.vertex_labels),
+        fadj = deepcopy(graph.graph.fadjlist),
+        badj = deepcopy(graph.graph.badjlist),
+    )
+end
+
+Test.@testset "Corrector graph topology copy matches deepcopy" begin
+    rng = StableRNGs.StableRNG(4012)
+    raw = indel_topology_copy_fixture(rng)
+    raw_layout = indel_graph_layout(raw)
+    Test.@test Graphs.ne(raw) > Graphs.nv(raw)  # branching fixture
+
+    copied = Mycelia._copy_corrector_graph_topology(raw)
+    reference = deepcopy(raw)
+    Test.@test typeof(copied) == typeof(raw)
+    Test.@test indel_graph_layout(copied) == indel_graph_layout(reference)
+    Test.@test all(label -> copied[label] === raw[label], MetaGraphsNext.labels(raw))
+    Test.@test all(
+        edge -> copied[edge...] === raw[edge...], MetaGraphsNext.edge_labels(raw))
+    Test.@test copied.graph !== raw.graph
+    Test.@test copied.graph.fadjlist !== raw.graph.fadjlist
+    Test.@test copied.vertex_labels !== raw.vertex_labels
+
+    copied_cleanup = Mycelia._clean_indel_frontier_graph!(copied, 11)
+    reference_cleanup = Mycelia._clean_indel_frontier_graph!(reference, 11)
+    Test.@test copied_cleanup == reference_cleanup
+    Test.@test copied_cleanup["graph_cleanup_vertices_after"] <
+               copied_cleanup["graph_cleanup_vertices_before"]
+    Test.@test indel_graph_layout(copied) == indel_graph_layout(reference)
+    # Cleaning the copy leaves the raw graph's topology and tables untouched.
+    Test.@test indel_graph_layout(raw) == raw_layout
+
+    # Soft-EM weights resolve identically on shared and deep-copied edges.
+    accumulator = Mycelia.Rhizomorph.SoftEdgeWeightAccumulator()
+    for (index, edge) in enumerate(MetaGraphsNext.edge_labels(raw))
+        isodd(index) || continue
+        Mycelia.Rhizomorph.accumulate_path_probability!(
+            accumulator, [edge], 0.25 * (index % 7))
+    end
+    weighted(cleaned) = Mycelia.Rhizomorph._with_soft_edge_weight_scope(
+        raw, accumulator) do
+        Mycelia.Rhizomorph._with_soft_edge_weight_scope(cleaned, accumulator) do
+            Mycelia.build_correction_weighted_graph(cleaned)
+        end
+    end
+    copied_weighted = weighted(copied)
+    reference_weighted = weighted(reference)
+    Test.@test collect(MetaGraphsNext.labels(copied_weighted)) ==
+               collect(MetaGraphsNext.labels(reference_weighted))
+    Test.@test collect(MetaGraphsNext.edge_labels(copied_weighted)) ==
+               collect(MetaGraphsNext.edge_labels(reference_weighted))
+    Test.@test all(MetaGraphsNext.edge_labels(reference_weighted)) do edge
+        a = copied_weighted[edge...]
+        b = reference_weighted[edge...]
+        a.weight === b.weight && a.src_strand == b.src_strand &&
+            a.dst_strand == b.dst_strand
+    end
+end
