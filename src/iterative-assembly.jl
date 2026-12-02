@@ -6038,13 +6038,43 @@ function find_optimal_sequence_path(read::FASTX.FASTQ.Record, graph, k::Int;
 end
 
 """
+    _corrector_read_alphabet(graph, sequence_string) -> Symbol
+
+Alphabet used to k-merize a read against the corrector `graph`. Content
+detection (`detect_alphabet`) is used unchanged, except that a read classified as
+`:AA` on a nucleotide k-mer graph is read as that graph's nucleotide alphabet.
+Content detection labels a DNA read carrying IUPAC ambiguity codes (for example
+`K`, `M`, `R`, `S`, `Y`, which are also amino-acid letters) as protein; k-merizing
+it as protein and looking the protein k-mers up in a DNA graph throws a
+`MethodError` that aborts the threaded batch. Read as DNA instead, the 2-bit
+k-mer iterator throws `BioSequences.EncodeError` on the ambiguous base, which the
+callers already handle by skipping and counting the read, exactly as for `N`.
+"""
+function _corrector_read_alphabet(graph, sequence_string::AbstractString)::Symbol
+    alphabet = Mycelia.detect_alphabet(sequence_string)
+    alphabet == :AA || return alphabet
+    nucleotide = _corrector_graph_nucleotide_alphabet(graph)
+    return nucleotide === nothing ? alphabet : nucleotide
+end
+
+_corrector_graph_nucleotide_alphabet(graph)::Union{Nothing, Symbol} = nothing
+
+function _corrector_graph_nucleotide_alphabet(
+        graph::MetaGraphsNext.MetaGraph{C, G, L},
+)::Union{Nothing, Symbol} where {C, G, L}
+    L <: Kmers.Kmer{<:BioSequences.DNAAlphabet} && return :DNA
+    L <: Kmers.Kmer{<:BioSequences.RNAAlphabet} && return :RNA
+    return nothing
+end
+
+"""
 Calculate likelihood of a FASTQ read given the current graph.
 """
 function calculate_read_likelihood(
         read::FASTX.FASTQ.Record, graph, k::Int; graph_mode::Symbol = :canonical)::Float64
     # Detect sequence type dynamically using existing alphabets.jl functions
     sequence_string = FASTX.sequence(String, read)
-    alphabet = Mycelia.detect_alphabet(sequence_string)
+    alphabet = _corrector_read_alphabet(graph, sequence_string)
     sequence_type = Mycelia.alphabet_to_biosequence_type(alphabet)
 
     sequence = Mycelia.extract_typed_sequence(read, sequence_type)
@@ -7076,7 +7106,7 @@ function try_viterbi_path_improvement(read::FASTX.FASTQ.Record,
                           Mycelia.Rhizomorph.SoftEdgeWeightAccumulator()
     try
         sequence_string = FASTX.sequence(String, read)
-        alphabet = Mycelia.detect_alphabet(sequence_string)
+        alphabet = _corrector_read_alphabet(graph, sequence_string)
         sequence_type = Mycelia.alphabet_to_biosequence_type(alphabet)
         sequence = Mycelia.extract_typed_sequence(read, sequence_type)
         # NOTE: `_record_kmer_iterator` uses a 2-bit (unambiguous) k-mer iterator,
