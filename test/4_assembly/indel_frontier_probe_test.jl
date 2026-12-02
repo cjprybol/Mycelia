@@ -2714,7 +2714,7 @@ Test.@testset "Corrector graph topology copy matches deepcopy" begin
     raw_layout = indel_graph_layout(raw)
     Test.@test Graphs.ne(raw) > Graphs.nv(raw)  # branching fixture
 
-    copied = Mycelia._copy_corrector_graph_topology(raw)
+    copied = Mycelia.Rhizomorph._copy_graph_topology(raw)
     reference = deepcopy(raw)
     Test.@test typeof(copied) == typeof(raw)
     Test.@test indel_graph_layout(copied) == indel_graph_layout(reference)

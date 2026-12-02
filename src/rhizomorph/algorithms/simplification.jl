@@ -1653,6 +1653,44 @@ function prune_disconnected_error_components!(graph::MetaGraphsNext.MetaGraph;
 end
 
 """
+    _copy_graph_topology(graph) -> MetaGraphsNext.MetaGraph
+
+Copy `graph` for a caller that will change only its topology (delete vertices
+or edges), such as before `clean_corrector_graph!`: the adjacency lists and
+label tables are new, while vertex and edge data objects are shared with
+`graph`. Writing to a data object of either graph is visible in both, so use
+`deepcopy` when vertex or edge data will be modified.
+
+The copy is built the way `deepcopy(graph)` builds its tables on Julia 1.10, so
+it has the same vertex codes and iterates labels, edge labels and both data
+tables in the same order as `deepcopy(graph)` would: the adjacency lists and the
+code-to-label table are deep-copied, and each label-keyed table is rebuilt by
+inserting the original's entries, in iteration order, into an empty table (what
+`deepcopy` does for a `Dict` whose entries are not bits types).
+"""
+function _copy_graph_topology(
+        graph::MetaGraphsNext.MetaGraph,
+)::MetaGraphsNext.MetaGraph
+    vertex_properties = empty(graph.vertex_properties)
+    for (label, properties) in graph.vertex_properties
+        vertex_properties[label] = properties
+    end
+    edge_data = empty(graph.edge_data)
+    for (edge, data) in graph.edge_data
+        edge_data[edge] = data
+    end
+    return typeof(graph)(
+        deepcopy(graph.graph),
+        deepcopy(graph.vertex_labels),
+        vertex_properties,
+        edge_data,
+        deepcopy(graph.graph_data),
+        deepcopy(graph.weight_function),
+        deepcopy(graph.default_weight),
+    )
+end
+
+"""
     clean_corrector_graph!(graph; k=21, clip_tips=true, collapse_bubbles=true, ...) -> Dict{String,Any}
 
 Linear-time defragmentation of a corrector graph. It runs on the final graph

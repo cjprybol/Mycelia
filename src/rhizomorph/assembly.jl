@@ -3147,9 +3147,12 @@ function _qualmer_graph_to_assembly(graph, num_input_sequences::Int, config;
     # configured support/length/topology heuristics remove qualifying tips,
     # bubbles, and components before extraction. These are conservative assembly
     # heuristics, not biological proofs: genuine low-coverage structures can meet
-    # their thresholds. Operate on a deepcopy so a REUSED corrector final-pass
-    # graph (td-04tb) is not mutated for other consumers; the cleaned copy is what
-    # we both extract contigs from AND return in the AssemblyResult.
+    # their thresholds. Operate on a copy so a REUSED corrector final-pass graph
+    # (td-04tb) is not mutated for other consumers; the cleaned copy is what we
+    # both extract contigs from AND return in the AssemblyResult. Cleaning only
+    # deletes vertices and edges, so the copy shares vertex/edge data with the
+    # input (`Rhizomorph._copy_graph_topology`; same codes and iteration order as
+    # a deepcopy).
     # Opt-in quality-weighted traversal (td-4e19d.2). Under the `:evidence` default this
     # block is an EXACT no-op, so every existing benchmark result is unchanged. Under
     # `:quality` it prunes low-Phred vertices BEFORE extraction, which is the only way
@@ -3167,7 +3170,7 @@ function _qualmer_graph_to_assembly(graph, num_input_sequences::Int, config;
 
     cleanup_stats = nothing
     if graph_cleanup
-        graph = deepcopy(graph)
+        graph = Rhizomorph._copy_graph_topology(graph)
         cleanup_stats = Rhizomorph.clean_corrector_graph!(
             graph; k = config.k === nothing ? 21 : config.k)
         _log_info(config,
