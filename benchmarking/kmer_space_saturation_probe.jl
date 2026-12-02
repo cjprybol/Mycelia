@@ -1,14 +1,15 @@
 # Scale-model probe: does k_ref sequence-space SATURATION break the error estimator?
 #
-# The hypothesis is that k_ref=13 (space 4^13 = 67.1M) saturates on real-sized inputs.
-# At E. coli scale (5 Mb, 30x, 10% ONT error) the reads need ~200M distinct 13-mers,
-# ~3x the whole space, so unrelated loci must collide, counts inflate, solid_fraction
-# rises toward 1, and the estimate collapses toward 0.
+# The hypothesis is that k_ref=13 saturates on real-sized inputs. DNA reads are
+# counted canonically, so the space is the 4^13/2 = 33.5M reverse-complement
+# classes. At E. coli scale (5 Mb, 30x, 10% ONT error) the reads need ~200M
+# distinct 13-mers, ~6x the whole space, so unrelated loci must collide, counts
+# inflate, solid_fraction rises toward 1, and the estimate collapses toward 0.
 #
 # Simulating 5 Mb at 30x on a laptop is out of scope. Instead this is a SCALE MODEL:
 # hold the genome small and shrink the k-mer SPACE by lowering k_ref, which reproduces
 # the same saturation ratio at negligible cost. If the estimate collapses as
-# distinct_kmers/4^k_ref approaches 1, the mechanism is confirmed and the k_ref=13
+# distinct keys / space approaches 1, the mechanism is confirmed and the k_ref=13
 # default is unsafe at real genome scale.
 #
 # This is a probe, not a deliverable. Ground truth is exact (uniform substitutions).

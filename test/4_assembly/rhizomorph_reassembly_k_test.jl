@@ -242,6 +242,16 @@ Test.@testset "Rhizomorph Re-assembly K Selection" begin
         Test.@test occursin("space of 512 (reverse-complement classes)",
             saturated.value.msg)
 
+        # One N must not hide the saturation: N is not part of the DNA space and
+        # its windows are not counted toward occupancy.
+        with_n = copy(reads)
+        with_n[1] = "N" * with_n[1][2:end]
+        n_saturated = Test.@test_throws ArgumentError R.estimate_residual_error(
+            with_n; k_ref = 5)
+        Test.@test occursin("|A|=4", n_saturated.value.msg)
+        Test.@test occursin("space of 512 (reverse-complement classes)",
+            n_saturated.value.msg)
+
         # Unsaturated default k_ref=13 on this small genome still returns a
         # finite, non-zero estimate (the validation harness lives in this regime).
         estimate_13 = R.estimate_residual_error(reads; k_ref = 13)
@@ -266,8 +276,31 @@ Test.@testset "Rhizomorph Re-assembly K Selection" begin
             binary_reads; k_ref = 8)
         Test.@test occursin("saturat", lowercase(binary.value.msg))
         Test.@test occursin("|A|=2", binary.value.msg)
-        Test.@test occursin("256", binary.value.msg)
-        Test.@test occursin("(|A|^k_ref)", binary.value.msg)
+        Test.@test occursin("space of 256 (|A|^k_ref)", binary.value.msg)
+    end
+
+    Test.@testset "saturation limit boundary on DNA (td-jkuq)" begin
+        R = Mycelia.Rhizomorph
+        k = 5
+        classes = Set{String}()
+        for word in Iterators.product(ntuple(_ -> "ACGT", k)...)
+            kmer = String(collect(word))
+            rc = String(reverse(map(R._dna_complement_char, collect(kmer))))
+            push!(classes, min(kmer, rc))
+        end
+        representatives = sort!(collect(classes))
+        Test.@test length(representatives) == 512
+        # One read per class representative, each read twice so every key is
+        # solid. The first 486 representatives already use all four bases, so
+        # the space is 512.
+        doubled(n) = vcat(representatives[1:n], representatives[1:n])
+        Test.@test Set(Iterators.flatten(representatives[1:486])) ==
+                   Set(['A', 'C', 'G', 'T'])
+        # 486 / 512 = 0.9492 < 0.95: the estimate proceeds.
+        Test.@test R._kmer_spectrum_residual_error(doubled(486), k, 2) == 0.0
+        # 487 / 512 = 0.9512 >= 0.95: refuse.
+        Test.@test_throws ArgumentError R._kmer_spectrum_residual_error(
+            doubled(487), k, 2)
     end
 
     Test.@testset "k-mer space counts reverse-complement classes for DNA (td-jkuq)" begin
@@ -280,20 +313,31 @@ Test.@testset "Rhizomorph Re-assembly K Selection" begin
         Test.@test R._dynamic_k_kmer_space(acgt, 5, true) == (4, 512.0)
         # Canonical, even k: 4^2 = 16 palindromic 4-mers, (256 + 16) / 2 = 136.
         Test.@test R._dynamic_k_kmer_space(acgt, 4, true) == (4, 136.0)
-        # The complement closes the alphabet: reads of only A and C can still
-        # produce keys whose reverse complement uses G and T.
-        Test.@test R._dynamic_k_kmer_space([collect("AC")], 5, true) == (4, 512.0)
-        # N is its own complement, so odd k gains 5^1 palindromes: (125 + 5) / 2.
-        Test.@test R._dynamic_k_kmer_space([collect("ACGTN")], 3, true) == (5, 65.0)
-        # Brute force agrees with the formula on small k.
-        for k in 1:6
-            classes = Set{String}()
-            for word in Iterators.product(ntuple(_ -> "ACGT", k)...)
-                kmer = String(collect(word))
-                rc = String(reverse(map(R._dna_complement_char, collect(kmer))))
-                push!(classes, min(kmer, rc))
+        # Reads over only A and C reach 2^5 = 32 classes: no class holds two
+        # A/C words, so the other 480 classes are unreachable.
+        Test.@test R._dynamic_k_kmer_space([collect("AC")], 5, true) == (2, 32.0)
+        # Only C/G is complement-closed in {A,C,G}: 3^2 - (2^2 - 2) / 2 = 8.
+        Test.@test R._dynamic_k_kmer_space([collect("ACG")], 2, true) == (3, 8.0)
+        # N is an unknown base, not part of the space.
+        Test.@test R._dynamic_k_kmer_space([collect("ACGTN")], 3, true) == (4, 32.0)
+        # Brute force: count the classes reachable from words over each
+        # alphabet, and the distinct production canonical hash keys of those
+        # words; both must equal the formula.
+        for letters in ("ACGT", "AC", "ACG", "AT")
+            for k in 1:5
+                classes = Set{String}()
+                hash_keys = Set{UInt64}()
+                for word in Iterators.product(ntuple(_ -> letters, k)...)
+                    characters = collect(word)
+                    kmer = String(characters)
+                    rc = String(reverse(map(R._dna_complement_char, characters)))
+                    push!(classes, min(kmer, rc))
+                    push!(hash_keys, R._dynamic_k_canonical_window_hash(characters, 1, k))
+                end
+                space = R._dynamic_k_kmer_space([collect(letters)], k, true)[2]
+                Test.@test space == length(classes)
+                Test.@test space == length(hash_keys)
             end
-            Test.@test R._dynamic_k_kmer_space(acgt, k, true)[2] == length(classes)
         end
     end
 end
