@@ -2555,3 +2555,102 @@ Test.@testset "Indel frontier probe metrics on a branching graph match master" b
         Test.@test metrics.frontier_work == work
     end
 end
+
+Test.@testset "Graph-size lower bound refuses an indel memory fit without measuring" begin
+    # Pure rule: variants * lower_bound > limit, without overflow.
+    Test.@test Mycelia._indel_graph_bytes_prove_overflow(2, 11, 21)
+    Test.@test !Mycelia._indel_graph_bytes_prove_overflow(2, 10, 21)
+    Test.@test !Mycelia._indel_graph_bytes_prove_overflow(2, 10, 20)
+    Test.@test Mycelia._indel_graph_bytes_prove_overflow(4, 6, 23)
+    Test.@test !Mycelia._indel_graph_bytes_prove_overflow(4, 6, 24)
+    Test.@test Mycelia._indel_graph_bytes_prove_overflow(
+        2, typemax(Int), typemax(Int))
+    Test.@test !Mycelia._indel_graph_bytes_prove_overflow(0, 10, 5)
+    Test.@test !Mycelia._indel_graph_bytes_prove_overflow(2, 10, 0)
+    Test.@test !Mycelia._indel_graph_bytes_prove_overflow(2, -1, 5)
+
+    k = 7
+    sequence = first(indel_classifier_de_bruijn_sequence(k), 80)
+    reads = FASTX.FASTQ.Record[
+        indel_classifier_fastq("lower_bound_a", sequence),
+        indel_classifier_fastq("lower_bound_b", sequence),
+        indel_classifier_fastq("lower_bound_c", sequence[11:70]),
+    ]
+    # The bound must not exceed the summarysize walk on every graph shape the
+    # corrector builds, on a deep copy, and on a cleaned copy.
+    for mode in (:singlestrand, :canonical, :doublestrand)
+        graph = Mycelia.Rhizomorph.build_qualmer_graph(reads, k; mode = mode)
+        lower = Mycelia._indel_graph_memory_lower_bound(graph)
+        measured = Mycelia._indel_graph_memory_bytes(graph)
+        Test.@test 0 < lower < measured
+        copied = deepcopy(graph)
+        Test.@test Mycelia._indel_graph_memory_lower_bound(copied) == lower
+        Mycelia.Rhizomorph.clean_corrector_graph!(copied; k = k)
+        Test.@test Mycelia._indel_graph_memory_lower_bound(copied) <=
+                   Mycelia._indel_graph_memory_bytes(copied)
+    end
+
+    graph = Mycelia.Rhizomorph.build_qualmer_graph(reads, k; mode = :doublestrand)
+    lower = Mycelia._indel_graph_memory_lower_bound(graph)
+    measured = Mycelia._indel_graph_memory_bytes(graph)
+
+    # One evidence dictionary reached from two vertices is counted once.
+    labels = collect(MetaGraphsNext.labels(graph))
+    new_vertex_graph = () -> MetaGraphsNext.MetaGraph(
+        Graphs.DiGraph();
+        label_type = eltype(labels),
+        vertex_data_type = typeof(graph[first(labels)]),
+        edge_data_type = Mycelia.Rhizomorph.QualmerEdgeData,
+    )
+    single = new_vertex_graph()
+    single[labels[1]] = graph[labels[1]]
+    aliased = new_vertex_graph()
+    aliased[labels[1]] = graph[labels[1]]
+    aliased[labels[2]] = graph[labels[1]]
+    Test.@test Mycelia._indel_graph_memory_lower_bound(single) > 0
+    Test.@test Mycelia._indel_graph_memory_lower_bound(aliased) ==
+               Mycelia._indel_graph_memory_lower_bound(single)
+    Test.@test Mycelia._indel_graph_memory_lower_bound(aliased) <=
+               Mycelia._indel_graph_memory_bytes(aliased)
+
+    # Under a limit the bound already exceeds, the rule refuses without the walk,
+    # and the walk-based rule agrees.
+    measure_must_not_run = _ -> error("graph measured despite the lower-bound refusal")
+    for variants in (2, 4)
+        limit = variants * lower - 1
+        Test.@test Mycelia._indel_graph_bytes_prove_overflow(variants, lower, limit)
+        Test.@test !Mycelia._indel_graph_variants_fit_memory(
+            graph, variants, limit; measure_graph_bytes = measure_must_not_run)
+        Test.@test !Mycelia._indel_graph_variants_fit_memory(
+            graph, variants, limit;
+            measure_graph_lower_bound = _ -> 0)
+        telemetry = Mycelia._indel_graph_memory_telemetry(
+            graph, variants, limit, "skipped_memory_limit")
+        Test.@test telemetry["graph_bytes_lower_bound"] == lower
+        Test.@test !haskey(telemetry, "measured_graph_bytes")
+        Test.@test telemetry["projected_graph_variants"] == variants
+        Test.@test telemetry["memory_limit"] == limit
+    end
+
+    # At a limit the bound does not exceed, the walk runs exactly once, and the
+    # telemetry reports the measured size as before.
+    limit = 2 * lower
+    Test.@test !Mycelia._indel_graph_bytes_prove_overflow(2, lower, limit)
+    measurements = Ref(0)
+    counting_measure = function (g)
+        measurements[] += 1
+        return Mycelia._indel_graph_memory_bytes(g)
+    end
+    Mycelia._indel_graph_variants_fit_memory(
+        graph, 2, limit; measure_graph_bytes = counting_measure)
+    Test.@test measurements[] == 1
+    telemetry = Mycelia._indel_graph_memory_telemetry(
+        graph, 2, limit, "skipped_weighted_memory_limit")
+    Test.@test telemetry["measured_graph_bytes"] == measured
+    Test.@test !haskey(telemetry, "graph_bytes_lower_bound")
+
+    # A reduced graph without evidence containers has a zero bound, so it never
+    # takes the shortcut.
+    Test.@test Mycelia._indel_graph_memory_lower_bound(
+        indel_frontier_high_degree_graph(4)) == 0
+end
