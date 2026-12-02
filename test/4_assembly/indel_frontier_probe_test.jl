@@ -2656,6 +2656,22 @@ Test.@testset "Frontier cell set iterates in Base.Set order" begin
         end
         reference = Set{Int}([17, 3, 99, 3])
         Test.@test collect(reused) == collect(reference)
+
+        # A probe that returned early still holds sets; reclaiming frees them.
+        held = Mycelia._acquire_indel_frontier_set!(pool)
+        Test.@test length(pool.in_use) == 2
+        Mycelia._reclaim_indel_frontier_sets!(pool)
+        Test.@test isempty(pool.in_use)
+        Test.@test length(pool.free) == 2
+        Test.@test any(set -> set === held, pool.free)
+        double_release = try
+            Mycelia._release_indel_frontier_set!(pool, held)
+            nothing
+        catch exception
+            exception
+        end
+        Test.@test double_release isa ArgumentError
+        Test.@test occursin("released twice", sprint(showerror, double_release))
     end
 end
 
@@ -2743,4 +2759,49 @@ Test.@testset "Corrector graph topology copy matches deepcopy" begin
         a.weight === b.weight && a.src_strand == b.src_strand &&
             a.dst_strand == b.dst_strand
     end
+end
+
+Test.@testset "A shared frontier set pool does not change probe metrics" begin
+    # The branching fixture from the classifier testset: windows that complete,
+    # windows that stop at the work limit, and an unanchored start.
+    alphabet = collect("ACGT")
+    records = FASTX.FASTQ.Record[]
+    for a in alphabet, b in alphabet, c in alphabet, d in alphabet
+        sequence = string(a, b, c, d)
+        push!(records, indel_classifier_fastq("pool_$(length(records) + 1)", sequence))
+    end
+    graph = Mycelia.Rhizomorph.build_qualmer_graph(records, 3; mode = :singlestrand)
+    cycle = indel_classifier_de_bruijn_sequence(3)
+    long_sequence = first(repeat(cycle, cld(200, length(cycle))), 200)
+    config = Mycelia._indel_probe_config(indel_classifier_params(), :singlestrand)
+    pool = Mycelia._indel_frontier_set_pool(graph)
+    summary = Mycelia._indel_frontier_graph_summary(graph)
+    for (length_cut, work_limit) in [(200, 40), (12, typemax(Int)), (200, 2_000),
+            (30, 300), (5, typemax(Int)), (200, 40)]
+        observation = indel_classifier_observations(
+            indel_classifier_fastq("pool_probe", first(long_sequence, length_cut)), 3)
+        fresh = Mycelia._probe_indel_frontier(
+            graph, observation, :DNA; config = config,
+            strand_mode = :singlestrand, work_limit = work_limit)
+        pooled = Mycelia._probe_indel_frontier(
+            graph, observation, :DNA; config = config,
+            strand_mode = :singlestrand, work_limit = work_limit,
+            graph_summary = summary, frontier_pool = pool)
+        Test.@test pooled == fresh
+    end
+    Test.@test !isempty(pool.free) || !isempty(pool.in_use)
+
+    wrong_pool = Mycelia._IndelFrontierSetPool{Int}()
+    observation = indel_classifier_observations(
+        indel_classifier_fastq("pool_probe", first(long_sequence, 12)), 3)
+    mismatch = try
+        Mycelia._probe_indel_frontier(
+            graph, observation, :DNA; config = config,
+            strand_mode = :singlestrand, frontier_pool = wrong_pool)
+        nothing
+    catch exception
+        exception
+    end
+    Test.@test mismatch isa ArgumentError
+    Test.@test occursin("frontier_pool holds", sprint(showerror, mismatch))
 end

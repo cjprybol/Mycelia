@@ -1973,29 +1973,63 @@ end
 """
     _IndelFrontierSetPool{C}
 
-Free list of `_IndelFrontierCellSet`s for one probe. `_acquire_indel_frontier_set!`
-returns a set reset to the newly-constructed state; a set must not be used after
-it is passed to `_release_indel_frontier_set!`.
+Reusable `_IndelFrontierCellSet`s for `_probe_indel_frontier`. A scheduler that
+probes many windows passes one pool to every probe so the sets' storage, grown
+to the largest frontier seen, is reused rather than reallocated per probe.
+
+`_acquire_indel_frontier_set!` returns a set reset to the newly-constructed
+state and records it as in use; `_release_indel_frontier_set!` returns it to
+the free list. A probe calls `_reclaim_indel_frontier_sets!` on entry, which
+frees every set an earlier probe still held when it returned early. A set must
+not be used after it is released or reclaimed. Probes sharing a pool must run
+one at a time.
 """
 struct _IndelFrontierSetPool{C}
     free::Vector{_IndelFrontierCellSet{C}}
+    in_use::Vector{_IndelFrontierCellSet{C}}
 end
 
-_IndelFrontierSetPool{C}() where {C} =
-    _IndelFrontierSetPool{C}(_IndelFrontierCellSet{C}[])
+_IndelFrontierSetPool{C}() where {C} = _IndelFrontierSetPool{C}(
+    _IndelFrontierCellSet{C}[], _IndelFrontierCellSet{C}[])
+
+"""
+    _indel_frontier_set_pool(graph) -> _IndelFrontierSetPool
+
+A pool for probes of `graph` (or of any graph with the same label type).
+"""
+function _indel_frontier_set_pool(
+        graph::MetaGraphsNext.MetaGraph,
+)::_IndelFrontierSetPool
+    label_type = _viterbi_graph_label_type(graph)
+    return _IndelFrontierSetPool{_IndelFrontierCell{label_type}}()
+end
 
 function _acquire_indel_frontier_set!(
         pool::_IndelFrontierSetPool{C},
 )::_IndelFrontierCellSet{C} where {C}
-    isempty(pool.free) && return _IndelFrontierCellSet{C}()
-    return _reset_indel_frontier_set!(pop!(pool.free))
+    set = isempty(pool.free) ? _IndelFrontierCellSet{C}() :
+          _reset_indel_frontier_set!(pop!(pool.free))
+    push!(pool.in_use, set)
+    return set
 end
 
 function _release_indel_frontier_set!(
         pool::_IndelFrontierSetPool{C},
         set::_IndelFrontierCellSet{C},
 )::Nothing where {C}
+    index = findfirst(held -> held === set, pool.in_use)
+    index === nothing && throw(ArgumentError(
+        "frontier set released twice or not acquired from this pool"))
+    deleteat!(pool.in_use, index)
     push!(pool.free, set)
+    return nothing
+end
+
+function _reclaim_indel_frontier_sets!(
+        pool::_IndelFrontierSetPool,
+)::Nothing
+    append!(pool.free, pool.in_use)
+    empty!(pool.in_use)
     return nothing
 end
 
@@ -2370,7 +2404,9 @@ limit hit during expansion never reports a partial column as complete.
 
 `graph_summary` may be supplied by a multi-window scheduler to reuse one
 topology scan for every window on the same immutable graph. Omitting it preserves
-the direct-call behavior and computes the summary locally.
+the direct-call behavior and computes the summary locally. `frontier_pool` (from
+`_indel_frontier_set_pool`) likewise lets such a scheduler reuse the frontier
+sets' storage across probes; it does not change the result.
 """
 function _probe_indel_frontier(
         graph::MetaGraphsNext.MetaGraph,
@@ -2380,6 +2416,7 @@ function _probe_indel_frontier(
         strand_mode::Symbol,
         work_limit::Int = typemax(Int),
         graph_summary::Union{Nothing, NamedTuple} = nothing,
+        frontier_pool::Union{Nothing, _IndelFrontierSetPool} = nothing,
 )::IndelFrontierMetrics
     work_limit < 0 && throw(ArgumentError(
         "work_limit must be non-negative, got $work_limit"))
@@ -2431,7 +2468,14 @@ function _probe_indel_frontier(
     # orientation without consulting its weight or likelihood.
     # Reusable cell sets (see `_IndelFrontierCellSet`): same iteration order as
     # fresh `Set{Cell}()`s without allocating new tables for every column.
-    frontier_pool = _IndelFrontierSetPool{Cell}()
+    if frontier_pool === nothing
+        frontier_pool = _IndelFrontierSetPool{Cell}()
+    else
+        frontier_pool isa _IndelFrontierSetPool{Cell} || throw(ArgumentError(
+            "frontier_pool holds $(eltype(eltype(frontier_pool.free))) cells; " *
+            "this graph needs $(Cell)"))
+        _reclaim_indel_frontier_sets!(frontier_pool)
+    end
     match_frontier = _acquire_indel_frontier_set!(frontier_pool)
     for start_strand in _indel_frontier_start_strands(
             successor_index, start_vertex, strand_mode, config.start_strand)

@@ -3626,7 +3626,8 @@ function _probe_indel_window(
         config::Any,
         graph_mode::Symbol,
         work_limit::Int,
-        graph_summary::NamedTuple,
+        graph_summary::NamedTuple;
+        frontier_pool = nothing,
 )::Any
     window_sequence = sequence[window]
     observations = [kmer for (kmer, _) in Kmers.UnambiguousDNAMers{k}(window_sequence)]
@@ -3636,6 +3637,7 @@ function _probe_indel_window(
         strand_mode = graph_mode,
         work_limit = work_limit,
         graph_summary = graph_summary,
+        frontier_pool = frontier_pool,
     )
 end
 
@@ -3647,12 +3649,13 @@ function _probe_indel_window_metric(
         config::Any,
         graph_mode::Symbol,
         work_limit::Int,
-        graph_summary::NamedTuple,
+        graph_summary::NamedTuple;
+        frontier_pool = nothing,
 )::Tuple{Dict{Symbol, Any}, Bool}
     try
         metrics = _probe_indel_window(
             graph, sequence, window, k, config, graph_mode, work_limit,
-            graph_summary)
+            graph_summary; frontier_pool = frontier_pool)
         return (
             _indel_frontier_metrics_dict(metrics),
             _indel_frontier_admitted(metrics, work_limit),
@@ -3917,6 +3920,8 @@ function _evaluate_indel_frontier_schedule_impl(
 
     config = _indel_probe_config(params, graph_mode)
     raw_summary = Mycelia._indel_frontier_graph_summary(raw_graph)
+    # One set pool for every raw and cleaned probe below (same label type).
+    frontier_pool = Mycelia._indel_frontier_set_pool(raw_graph)
     raw_metrics = Dict{Symbol, Any}[]
     raw_evaluated = 0
     raw_admitted = fill(false, requested)
@@ -3930,7 +3935,8 @@ function _evaluate_indel_frontier_schedule_impl(
             config,
             graph_mode,
             work_limit,
-            raw_summary,
+            raw_summary;
+            frontier_pool = frontier_pool,
         )
         metric[:read_index] = read_index
         metric[:window_start] = first(window)
@@ -4067,7 +4073,8 @@ function _evaluate_indel_frontier_schedule_impl(
                         config,
                         graph_mode,
                         work_limit,
-                        cleaned_summary,
+                        cleaned_summary;
+                        frontier_pool = frontier_pool,
                     )
                     metric[:read_index] = read_index
                     metric[:window_start] = first(window)
