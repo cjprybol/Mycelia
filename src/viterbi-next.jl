@@ -1739,14 +1739,21 @@ the limit, so that order is part of its output.
 
 Only the operations the probe uses are provided: `push!`, `filter!`,
 iteration, `length` and `isempty`. Storage beyond the logical table size is
-retained across resets; `spare_slots`/`spare_keys` are the rehash target and
-are swapped with the live table after each rehash.
+retained across resets; `spare_slots`/`spare_keys`/`spare_hashes` are the
+rehash target and are swapped with the live table after each rehash.
+
+Each stored cell's `hash` is kept in `hashes`, so a rehash places cells by the
+stored value instead of hashing every cell again (`Base.rehash!` recomputes
+it; the value, and so the layout, is the same). Hashing a frontier cell goes
+through `objectid`, which is the probe's most expensive step.
 """
 mutable struct _IndelFrontierCellSet{C}
     slots::Vector{UInt8}
     keys::Vector{C}
+    hashes::Vector{UInt}
     spare_slots::Vector{UInt8}
     spare_keys::Vector{C}
+    spare_hashes::Vector{UInt}
     table_size::Int
     count::Int
     ndel::Int
@@ -1756,7 +1763,7 @@ end
 
 function _IndelFrontierCellSet{C}() where {C}
     set = _IndelFrontierCellSet{C}(
-        UInt8[], C[], UInt8[], C[], 0, 0, 0, 1, 0)
+        UInt8[], C[], UInt[], UInt8[], C[], UInt[], 0, 0, 0, 1, 0)
     return _reset_indel_frontier_set!(set)
 end
 
@@ -1766,9 +1773,9 @@ function _indel_frontier_table_size(requested::Int)::Int
     return 1 << (8 * sizeof(Int) - leading_zeros(requested - 1))
 end
 
-# `Base.hashindex` on Julia 1.10: optimal slot and 7-bit short hash.
-@inline function _indel_frontier_hash_index(key, table_size::Int)::Tuple{Int, UInt8}
-    hsh = hash(key)::UInt
+# `Base.hashindex` on Julia 1.10 for a key whose `hash` is `hsh`: optimal slot
+# and 7-bit short hash.
+@inline function _indel_frontier_hash_index(hsh::UInt, table_size::Int)::Tuple{Int, UInt8}
     index = ((hsh % Int) & (table_size - 1)) + 1
     short_hash = (hsh >> (8 * sizeof(UInt) - 7)) % UInt8 | 0x80
     return index, short_hash
@@ -1777,10 +1784,12 @@ end
 function _ensure_indel_frontier_capacity!(
         slots::Vector{UInt8},
         keys::Vector,
+        hashes::Vector{UInt},
         table_size::Int,
 )::Nothing
     length(slots) < table_size && resize!(slots, table_size)
     length(keys) < table_size && resize!(keys, table_size)
+    length(hashes) < table_size && resize!(hashes, table_size)
     fill!(view(slots, 1:table_size), 0x00)
     return nothing
 end
@@ -1792,7 +1801,7 @@ Empty `set` into the state of a newly constructed `Set{C}()` (16 slots), keeping
 its storage.
 """
 function _reset_indel_frontier_set!(set::_IndelFrontierCellSet)::_IndelFrontierCellSet
-    _ensure_indel_frontier_capacity!(set.slots, set.keys, 16)
+    _ensure_indel_frontier_capacity!(set.slots, set.keys, set.hashes, 16)
     set.table_size = 16
     set.count = 0
     set.ndel = 0
@@ -1808,11 +1817,12 @@ function _rehash_indel_frontier_set!(
 )::Nothing
     old_slots = set.slots
     old_keys = set.keys
+    old_hashes = set.hashes
     old_size = set.table_size
     new_size = _indel_frontier_table_size(requested_size)
     set.idxfloor = 1
     if set.count == 0
-        _ensure_indel_frontier_capacity!(old_slots, old_keys, new_size)
+        _ensure_indel_frontier_capacity!(old_slots, old_keys, old_hashes, new_size)
         set.table_size = new_size
         set.ndel = 0
         set.maxprobe = 0
@@ -1820,14 +1830,16 @@ function _rehash_indel_frontier_set!(
     end
     new_slots = set.spare_slots
     new_keys = set.spare_keys
-    _ensure_indel_frontier_capacity!(new_slots, new_keys, new_size)
+    new_hashes = set.spare_hashes
+    _ensure_indel_frontier_capacity!(new_slots, new_keys, new_hashes, new_size)
     count = 0
     maxprobe = 0
     @inbounds for i in 1:old_size
         slot = old_slots[i]
         (slot & 0x80) != 0 || continue
         key = old_keys[i]
-        index, _ = _indel_frontier_hash_index(key, new_size)
+        hsh = old_hashes[i]
+        index, _ = _indel_frontier_hash_index(hsh, new_size)
         index0 = index
         while new_slots[index] != 0x00
             index = (index & (new_size - 1)) + 1
@@ -1836,12 +1848,15 @@ function _rehash_indel_frontier_set!(
         probe > maxprobe && (maxprobe = probe)
         new_slots[index] = slot
         new_keys[index] = key
+        new_hashes[index] = hsh
         count += 1
     end
     set.slots = new_slots
     set.keys = new_keys
+    set.hashes = new_hashes
     set.spare_slots = old_slots
     set.spare_keys = old_keys
+    set.spare_hashes = old_hashes
     set.table_size = new_size
     set.count = count
     set.ndel = 0
@@ -1854,6 +1869,7 @@ end
 function _indel_frontier_set_keyindex!(
         set::_IndelFrontierCellSet{C},
         key::C,
+        hsh::UInt,
 )::Tuple{Int, UInt8} where {C}
     while true
         table_size = set.table_size
@@ -1861,7 +1877,7 @@ function _indel_frontier_set_keyindex!(
         keys = set.keys
         iter = 0
         maxprobe = set.maxprobe
-        index, short_hash = _indel_frontier_hash_index(key, table_size)
+        index, short_hash = _indel_frontier_hash_index(hsh, table_size)
         avail = 0
         @inbounds while true
             slot = slots[index]
@@ -1899,13 +1915,23 @@ function Base.push!(
         set::_IndelFrontierCellSet{C},
         key::C,
 )::_IndelFrontierCellSet{C} where {C}
-    index, short_hash = _indel_frontier_set_keyindex!(set, key)
+    return _push_hashed_indel_frontier_cell!(set, key, hash(key)::UInt)
+end
+
+# `push!` for a key whose `hash` the caller already computed as `hsh`.
+function _push_hashed_indel_frontier_cell!(
+        set::_IndelFrontierCellSet{C},
+        key::C,
+        hsh::UInt,
+)::_IndelFrontierCellSet{C} where {C}
+    index, short_hash = _indel_frontier_set_keyindex!(set, key, hsh)
     index > 0 && return set
     index = -index
     @inbounds begin
         set.ndel -= set.slots[index] == 0x7f
         set.slots[index] = short_hash
         set.keys[index] = key
+        set.hashes[index] = hsh
     end
     set.count += 1
     index < set.idxfloor && (set.idxfloor = index)
@@ -2594,8 +2620,11 @@ function _probe_indel_frontier(
                         cell.net_gap + 1,
                         hop
                     )
-                    push!(next_deletions, next_cell)
-                    push!(deletion_frontier, next_cell)
+                    next_hash = hash(next_cell)::UInt
+                    _push_hashed_indel_frontier_cell!(
+                        next_deletions, next_cell, next_hash)
+                    _push_hashed_indel_frontier_cell!(
+                        deletion_frontier, next_cell, next_hash)
                 end
             end
             deletion_hop === match_frontier ||
@@ -2725,8 +2754,11 @@ function _probe_indel_frontier(
                             cell.net_gap + 1,
                             hop
                         )
-                        push!(next_deletions, next_cell)
-                        push!(new_deletion, next_cell)
+                        next_hash = hash(next_cell)::UInt
+                        _push_hashed_indel_frontier_cell!(
+                            next_deletions, next_cell, next_hash)
+                        _push_hashed_indel_frontier_cell!(
+                            new_deletion, next_cell, next_hash)
                     end
                 end
                 deletion_hop === new_match ||
