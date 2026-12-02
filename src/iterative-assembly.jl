@@ -687,6 +687,7 @@ const _CHECKPOINT_GRAPH_CLEANUP_KEYS = Set{String}((
     "graph_cleanup_status",
     "graph_cleanup_error_type",
     "measured_graph_bytes",
+    "graph_bytes_lower_bound",
     "current_live_bytes",
     "projected_graph_variants",
     "projected_peak_bytes",
@@ -1592,6 +1593,7 @@ function _normalize_indel_rung_telemetry(
             "graph_cleanup_components_pruned",
             "graph_cleanup_component_vertices_removed",
             "measured_graph_bytes",
+            "graph_bytes_lower_bound",
             "current_live_bytes",
             "projected_graph_variants",
             "projected_peak_bytes",
@@ -3778,6 +3780,85 @@ function _indel_graph_memory_bytes(
     return Int(Base.summarysize(raw_graph))
 end
 
+"""
+    _indel_graph_memory_lower_bound(raw_graph) -> Int
+
+A lower bound on `_indel_graph_memory_bytes(raw_graph)` (`Base.summarysize`)
+computed in one typed pass over the vertex and edge evidence, without the
+identity table `Base.summarysize` keeps for every object it visits.
+
+It sums the storage arrays (`slots`, `keys`, `vals`) of every evidence container
+of a full-evidence graph: each vertex's and edge's `evidence` dictionary, its
+per-dataset dictionaries, and the dictionary inside each per-observation `Set`.
+`Base.summarysize` charges every distinct reachable array at least its
+`Core.sizeof`. Everything else it charges (array headers, container and vertex
+structs, observation-ID strings, quality vectors, graph topology) is left out.
+Reduced vertex/edge types without an `evidence` field contribute 0.
+
+The bound holds when no two of these containers are the same object. An
+`evidence` dictionary reached twice is counted once. Below that level it is an
+assumption rather than a check: `add_evidence!` creates a fresh per-dataset
+dictionary and per-observation `Set` for each vertex and edge, and
+`_copy_evidence_data` and `deepcopy` copy them, so graphs from
+`build_qualmer_graph` and their copies satisfy it.
+"""
+function _indel_graph_memory_lower_bound(raw_graph::MetaGraphsNext.MetaGraph)::Int
+    seen = Base.IdSet{Any}()
+    total = 0
+    for label in MetaGraphsNext.labels(raw_graph)
+        total += _evidence_container_storage_bytes!(seen, raw_graph[label])
+    end
+    for (source, target) in MetaGraphsNext.edge_labels(raw_graph)
+        total += _evidence_container_storage_bytes!(seen, raw_graph[source, target])
+    end
+    return total
+end
+
+function _evidence_container_storage_bytes!(seen::Base.IdSet{Any}, data)::Int
+    hasproperty(data, :evidence) || return 0
+    evidence = getproperty(data, :evidence)
+    evidence isa Dict || return 0
+    evidence in seen && return 0
+    push!(seen, evidence)
+    total = _dict_storage_bytes(evidence)
+    for observations in values(evidence)
+        observations isa Dict || continue
+        total += _dict_storage_bytes(observations)
+        for entries in values(observations)
+            entries isa Set || continue
+            total += _dict_storage_bytes(entries.dict)
+        end
+    end
+    return total
+end
+
+_dict_storage_bytes(dict::Dict)::Int = Int(Core.sizeof(dict.slots)) +
+                                       Int(Core.sizeof(dict.keys)) +
+                                       Int(Core.sizeof(dict.vals))
+
+"""
+    _indel_graph_bytes_prove_overflow(variants, graph_bytes_lower_bound, memory_limit) -> Bool
+
+True only when `variants` and `memory_limit` are positive and
+`variants * graph_bytes_lower_bound > memory_limit` (computed without overflow).
+
+The exact rule in `_indel_graph_variants_fit_memory` refuses when
+`(variants - 1) * graph_bytes > memory_limit - live_bytes`. The graph is part of
+the live heap, so `live_bytes >= graph_bytes` (the premise of
+`_indel_live_heap_proves_fit`), and the left side plus `live_bytes` is then at
+least `variants * graph_bytes >= variants * graph_bytes_lower_bound`. A true
+result therefore implies the exact rule refuses at any live-heap reading,
+including the one it takes after measuring.
+"""
+function _indel_graph_bytes_prove_overflow(
+        variants::Int,
+        graph_bytes_lower_bound::Int,
+        memory_limit::Int,
+)::Bool
+    (variants > 0 && memory_limit > 0 && graph_bytes_lower_bound >= 0) || return false
+    return graph_bytes_lower_bound > fld(memory_limit, variants)
+end
+
 function _indel_additional_graph_bytes(
         graph_bytes::Int,
         variants::Int,
@@ -3822,6 +3903,7 @@ function _indel_graph_variants_fit_memory(
         variants::Int,
         memory_limit::Union{Nothing, Int};
         measure_graph_bytes = _indel_graph_memory_bytes,
+        measure_graph_lower_bound = _indel_graph_memory_lower_bound,
 )::Bool
     variants > 0 || throw(ArgumentError("variants must be positive, got $variants"))
     memory_limit === nothing && return true
@@ -3830,15 +3912,27 @@ function _indel_graph_variants_fit_memory(
     # `Base.summarysize`, which is slow on large graphs. When even `variants`
     # copies of the whole live heap fit, the graph fits too, assuming its
     # measured size does not exceed the live heap (see
-    # `_indel_live_heap_proves_fit`); skip the walk. Otherwise measure the graph.
+    # `_indel_live_heap_proves_fit`); skip the walk.
     _twmi_t = _twmi_t0()
     if _indel_live_heap_proves_fit(
         variants, Int(Base.gc_live_bytes()), memory_limit)
         _twmi_rec!("C_fit_fast", _twmi_t)
         return true
     end
+    _twmi_t = _twmi_t0()
+    _twmi_lower = measure_graph_lower_bound(raw_graph)
+    _twmi_rec!("C_fit_lower_bound", _twmi_t)
+    _twmi_count!("fit_lower_bound_GB", _twmi_lower / 1e9)
+    if _indel_graph_bytes_prove_overflow(variants, _twmi_lower, memory_limit)
+        _twmi_count!("fit_lower_bound_refusals", 1)
+        return false
+    end
+    _twmi_t = _twmi_t0()
     graph_bytes = measure_graph_bytes(raw_graph)
     _twmi_rec!("C_fit_measured", _twmi_t)
+    _twmi_count!("fit_measured_GB", graph_bytes / 1e9)
+    _twmi_count!("fit_lb_over_measured_permille", 1000 * _twmi_lower / max(graph_bytes, 1))
+    _twmi_lower > graph_bytes && _twmi_count!("FIT_LOWER_BOUND_EXCEEDS_MEASURED", 1)
     current_live_bytes = Int(Base.gc_live_bytes())
     current_live_bytes > memory_limit && return false
     additional_bytes = _indel_additional_graph_bytes(graph_bytes, variants)
@@ -3851,6 +3945,21 @@ function _indel_graph_memory_telemetry(
         memory_limit::Union{Nothing, Int},
         status::String,
 )::Dict{String, Any}
+    # When the lower bound alone proves the overflow, the fit rule refused without
+    # measuring the graph; report that bound rather than paying for the walk here.
+    if memory_limit !== nothing
+        graph_bytes_lower_bound = _indel_graph_memory_lower_bound(raw_graph)
+        if _indel_graph_bytes_prove_overflow(
+                variants, graph_bytes_lower_bound, memory_limit)
+            return Dict{String, Any}(
+                "graph_cleanup_status" => status,
+                "graph_bytes_lower_bound" => graph_bytes_lower_bound,
+                "current_live_bytes" => Int(Base.gc_live_bytes()),
+                "projected_graph_variants" => variants,
+                "memory_limit" => memory_limit,
+            )
+        end
+    end
     graph_bytes = _indel_graph_memory_bytes(raw_graph)
     current_live_bytes = Int(Base.gc_live_bytes())
     additional_bytes = _indel_additional_graph_bytes(graph_bytes, variants)
