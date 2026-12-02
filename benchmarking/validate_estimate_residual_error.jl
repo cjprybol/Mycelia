@@ -43,9 +43,11 @@
 #      reverse complement as two different k-mers, "HALVING the measured coverage on
 #      both-strand read sets". Predict: at matched true error and coverage, the
 #      double-strand estimate is biased HIGHER than the single-strand estimate.
-#      STATUS (td-05hf): `_kmer_spectrum_residual_error` now calls
-#      `_dynamic_k_canonical_window_hash`, so a locus and its reverse complement
-#      share one count. P2 described the estimator before that change. The tables
+#      STATUS (td-05hf): for DNA read sets (only A/C/G/T/N),
+#      `_kmer_spectrum_residual_error` now calls `_dynamic_k_canonical_window_hash`,
+#      so a locus and its reverse complement share one count. Any other character
+#      (protein, RNA `U`) keeps the strand-sensitive hash for the whole read set.
+#      P2 described the estimator before that change. The tables
 #      under benchmarking/results/estimate_residual_error_validation/ were
 #      measured then and are not regenerated here.
 #
