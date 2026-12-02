@@ -391,6 +391,13 @@ function _quality_residual_error(reads)::Union{Float64, Nothing}
     return base_count == 0 ? nothing : clamp(total_error / base_count, 0.0, 0.499)
 end
 
+# Occupancy at which the small-k_ref scale model
+# (benchmarking/kmer_space_saturation_probe.jl) first returns exactly 0.0.
+# Occupancy is distinct keys over `_dynamic_k_kmer_space`: taken from the
+# observed alphabet (not 4^k), and counting reverse-complement classes when the
+# read set is counted canonically.
+const _KMER_SPACE_SATURATION_LIMIT = 0.95
+
 # k-mer spectrum estimate: genomic k-mer positions (error-free) recur at ~coverage
 # and are "solid" (count >= solid_min); erroneous positions are singletons. The
 # solid FRACTION of k-mer occurrences approximates (1-e)^k_ref, so
@@ -412,6 +419,41 @@ function _dynamic_k_is_dna_alphabet(character_sequences)::Bool
     return true
 end
 
+# Number of distinct keys the residual-error count can hold at k_ref, and the
+# alphabet size it was computed from. Strand-sensitive counting: |A|^k_ref over
+# the observed alphabet. Canonical (DNA) counting: one key per reverse-complement
+# class over the observed alphabet closed under complement, (a^k + p) / 2, where
+# p counts the k-mers equal to their own reverse complement. For even k the first
+# half fixes the second, so p = a^(k/2). For odd k the middle letter must be its
+# own complement, which among A/C/G/T/N is only N, so p = a^((k-1)/2) when N is
+# present and 0 otherwise. For A/C/G/T this is 4^k/2 (odd k) or
+# (4^k + 4^(k/2))/2 (even k). Dividing canonical counts by |A|^k_ref instead caps
+# DNA occupancy near 0.5, below any useful saturation limit.
+function _dynamic_k_kmer_space(
+        character_sequences, k_ref::Int, canonical::Bool)::Tuple{Int, Float64}
+    alphabet = Set{Char}()
+    for characters in character_sequences
+        for c in characters
+            push!(alphabet, c)
+        end
+    end
+    if !canonical
+        alphabet_size = max(1, length(alphabet))
+        return alphabet_size, float(alphabet_size)^k_ref
+    end
+    for c in collect(alphabet)
+        push!(alphabet, _dna_complement_char(c))
+    end
+    alphabet_size = length(alphabet)
+    self_complementary = 'N' in alphabet ? 1 : 0
+    palindromes = float(alphabet_size)^(k_ref ÷ 2) *
+                  (iseven(k_ref) ? 1 : self_complementary)
+    return alphabet_size, (float(alphabet_size)^k_ref + palindromes) / 2
+end
+
+# When distinct k-mers fill most of the k-mer space (`_dynamic_k_kmer_space`),
+# unrelated loci share k-mers, the solid fraction rises toward 1, and this
+# formula silently returns 0.0. Refuse rather than emit that number (td-jkuq).
 function _kmer_spectrum_residual_error(reads, k_ref::Int, solid_min::Int)::Float64
     sequences = _collect_dynamic_k_sequences(reads)
     isempty(sequences) && return 0.0
@@ -431,6 +473,20 @@ function _kmer_spectrum_residual_error(reads, k_ref::Int, solid_min::Int)::Float
         end
     end
     total_occurrences == 0 && return 0.0
+    alphabet_size, space = _dynamic_k_kmer_space(character_sequences, k_ref, canonical)
+    occupancy = length(counts) / space
+    if occupancy >= _KMER_SPACE_SATURATION_LIMIT
+        space_display = (isfinite(space) && space < typemax(Int) && isinteger(space)) ?
+                        string(Int(space)) : string(space)
+        space_kind = canonical ? "reverse-complement classes" : "|A|^k_ref"
+        throw(ArgumentError(
+            "k-mer space is saturated at k_ref=$(k_ref): $(length(counts)) " *
+            "distinct k-mers occupy $(occupancy) of an |A|=$(alphabet_size) " *
+            "space of $(space_display) ($(space_kind)). The residual-error " *
+            "estimator is undefined in this regime and would silently return " *
+            "0.0. Raise k_ref so the k-mer space dominates the observed " *
+            "distinct-k-mer count."))
+    end
     solid_occurrences = 0
     for occurrence_count in values(counts)
         if occurrence_count >= solid_min
@@ -477,6 +533,17 @@ direct callers/tests). Combines two signals and returns the more conservative
 - **per-base Q-values** (FASTQ input only): `mean(10^(-Q/10))`.
 
 `reads` may be FASTQ/FASTA records, strings, or `BioSequence`s.
+
+# Throws
+
+`ArgumentError` when observed distinct k-mers occupy at least
+`_KMER_SPACE_SATURATION_LIMIT` (0.95) of the k-mer space. In that regime
+collisions inflate counts and the estimator would silently return 0.0. The
+space is `|A|^k_ref`, with the alphabet size `|A|` taken from the observed
+characters (case-insensitive), not hard-coded to 4. For DNA read sets, which
+are counted canonically, it is the number of reverse-complement classes:
+`4^k_ref / 2` for odd `k_ref` and `(4^k_ref + 4^(k_ref/2)) / 2` for even
+`k_ref` over A/C/G/T.
 """
 function estimate_residual_error(reads; k_ref::Int = 13, solid_min::Int = 2)::Float64
     kmer_error = _kmer_spectrum_residual_error(reads, k_ref, solid_min)

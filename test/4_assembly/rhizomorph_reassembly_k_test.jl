@@ -233,9 +233,14 @@ Test.@testset "Rhizomorph Re-assembly K Selection" begin
             push!(reads, String(observed))
         end
 
+        # These DNA reads are counted canonically, so distinct keys top out at
+        # the 4^5/2 = 512 reverse-complement classes; occupancy measured against
+        # 4^5 = 1024 would stay near 0.5 and never reach the limit.
         saturated = Test.@test_throws ArgumentError R.estimate_residual_error(reads; k_ref = 5)
         Test.@test occursin("saturat", lowercase(saturated.value.msg))
         Test.@test occursin("k_ref=5", saturated.value.msg)
+        Test.@test occursin("space of 512 (reverse-complement classes)",
+            saturated.value.msg)
 
         # Unsaturated default k_ref=13 on this small genome still returns a
         # finite, non-zero estimate (the validation harness lives in this regime).
@@ -262,6 +267,34 @@ Test.@testset "Rhizomorph Re-assembly K Selection" begin
         Test.@test occursin("saturat", lowercase(binary.value.msg))
         Test.@test occursin("|A|=2", binary.value.msg)
         Test.@test occursin("256", binary.value.msg)
+        Test.@test occursin("(|A|^k_ref)", binary.value.msg)
+    end
+
+    Test.@testset "k-mer space counts reverse-complement classes for DNA (td-jkuq)" begin
+        R = Mycelia.Rhizomorph
+        acgt = [collect("ACGT")]
+        # Strand-sensitive: |A|^k.
+        Test.@test R._dynamic_k_kmer_space(acgt, 5, false) == (4, 1024.0)
+        Test.@test R._dynamic_k_kmer_space([collect("AB")], 8, false) == (2, 256.0)
+        # Canonical, odd k: no 5-mer over A/C/G/T is its own reverse complement.
+        Test.@test R._dynamic_k_kmer_space(acgt, 5, true) == (4, 512.0)
+        # Canonical, even k: 4^2 = 16 palindromic 4-mers, (256 + 16) / 2 = 136.
+        Test.@test R._dynamic_k_kmer_space(acgt, 4, true) == (4, 136.0)
+        # The complement closes the alphabet: reads of only A and C can still
+        # produce keys whose reverse complement uses G and T.
+        Test.@test R._dynamic_k_kmer_space([collect("AC")], 5, true) == (4, 512.0)
+        # N is its own complement, so odd k gains 5^1 palindromes: (125 + 5) / 2.
+        Test.@test R._dynamic_k_kmer_space([collect("ACGTN")], 3, true) == (5, 65.0)
+        # Brute force agrees with the formula on small k.
+        for k in 1:6
+            classes = Set{String}()
+            for word in Iterators.product(ntuple(_ -> "ACGT", k)...)
+                kmer = String(collect(word))
+                rc = String(reverse(map(R._dna_complement_char, collect(kmer))))
+                push!(classes, min(kmer, rc))
+            end
+            Test.@test R._dynamic_k_kmer_space(acgt, k, true)[2] == length(classes)
+        end
     end
 end
 
