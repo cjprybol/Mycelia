@@ -714,6 +714,11 @@ Test.@testset "Iterative Assembly Tests" begin
             Test.@test length(updated) == length(mixed)
             Test.@test FASTX.sequence(String, updated[end]) == iupac_seq
             Test.@test diag_batch.unkmerizable_reads[] == 1
+
+            # A pass in which every read is unkmerizable says so in the log.
+            Test.@test_logs (:warn, r"EVERY read was skipped as unkmerizable") match_mode=:any Mycelia.improve_read_set_likelihood(
+                [iupac_read], graph, k; graph_mode = mode,
+                diagnostics = Mycelia.CorrectorDiagnostics(), enable_parallel = true)
         end
         # Graphs that are not nucleotide k-mer graphs keep content detection.
         Test.@test Mycelia._corrector_read_alphabet(nothing, iupac_seq) == :AA

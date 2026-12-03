@@ -3686,7 +3686,10 @@ function _evaluate_indel_frontier_schedule(
         memory_limit::Union{Nothing, Int} = nothing,
         clean_graph!::C = _clean_indel_frontier_graph!,
         weighted_graph_builder::W = build_correction_weighted_graph,
+        memory_preflight::Bool = true,
 )::NamedTuple where {C, W}
+    # `memory_preflight = false` runs the probes even when no memory-fit check can
+    # admit; the routing is the same (tests compare the two at one limit).
     return Mycelia.Rhizomorph._with_soft_edge_weight_scope(
         raw_graph, prior_soft_weights) do
         _evaluate_indel_frontier_schedule_impl(
@@ -3702,6 +3705,7 @@ function _evaluate_indel_frontier_schedule(
             memory_limit = memory_limit,
             clean_graph! = clean_graph!,
             weighted_graph_builder = weighted_graph_builder,
+            memory_preflight = memory_preflight,
         )
     end
 end
@@ -3888,6 +3892,7 @@ function _indel_graph_variants_fit_memory(
         memory_limit::Union{Nothing, Int};
         measure_graph_bytes = _indel_graph_memory_bytes,
         measure_graph_lower_bound = _indel_graph_memory_lower_bound,
+        read_live_bytes = _indel_gc_live_bytes,
 )::Bool
     variants > 0 || throw(ArgumentError("variants must be positive, got $variants"))
     memory_limit === nothing && return true
@@ -3898,7 +3903,7 @@ function _indel_graph_variants_fit_memory(
     # measured size does not exceed the live heap (see
     # `_indel_live_heap_proves_fit`); skip the walk.
     _indel_live_heap_proves_fit(
-        variants, Int(Base.gc_live_bytes()), memory_limit) && return true
+        variants, read_live_bytes(), memory_limit) && return true
     # When `variants` copies of a lower bound on the graph already exceed the
     # limit, the exact rule refuses at any live-heap reading (see
     # `_indel_graph_bytes_prove_overflow`); skip the walk. The bound is one typed
@@ -3907,11 +3912,14 @@ function _indel_graph_variants_fit_memory(
         variants, measure_graph_lower_bound(raw_graph), memory_limit) && return false
     # Otherwise measure the graph.
     graph_bytes = measure_graph_bytes(raw_graph)
-    current_live_bytes = Int(Base.gc_live_bytes())
+    current_live_bytes = read_live_bytes()
     current_live_bytes > memory_limit && return false
     additional_bytes = _indel_additional_graph_bytes(graph_bytes, variants)
     return additional_bytes <= memory_limit - current_live_bytes
 end
+
+# The live-heap reading the memory-fit rules use; tests inject their own.
+_indel_gc_live_bytes()::Int = Int(Base.gc_live_bytes())
 
 function _indel_graph_memory_telemetry(
         raw_graph::MetaGraphsNext.MetaGraph,
@@ -3964,14 +3972,16 @@ off.
 """
 function _indel_graph_memory_preflight_refuses(
         raw_graph::MetaGraphsNext.MetaGraph,
-        memory_limit::Union{Nothing, Int},
+        memory_limit::Union{Nothing, Int};
+        measure_graph_lower_bound = _indel_graph_memory_lower_bound,
+        read_live_bytes = _indel_gc_live_bytes,
 )::Bool
     memory_limit === nothing && return false
     memory_limit <= 0 && return true
-    _indel_live_heap_proves_fit(2, Int(Base.gc_live_bytes()), memory_limit) &&
+    _indel_live_heap_proves_fit(2, read_live_bytes(), memory_limit) &&
         return false
     return _indel_graph_bytes_prove_overflow(
-        2, _indel_graph_memory_lower_bound(raw_graph), memory_limit)
+        2, measure_graph_lower_bound(raw_graph), memory_limit)
 end
 
 function _try_build_correction_weighted_graph(
@@ -4001,6 +4011,7 @@ function _evaluate_indel_frontier_schedule_impl(
         memory_limit::Union{Nothing, Int},
         clean_graph!::C,
         weighted_graph_builder::W,
+        memory_preflight::Bool,
 )::NamedTuple where {C, W}
     candidates, read_sequences = _indel_candidate_windows(
         reads, k, hard_vertices, skip_flags, graph_mode)
@@ -4047,7 +4058,8 @@ function _evaluate_indel_frontier_schedule_impl(
     # `_indel_graph_memory_preflight_refuses`), the probes below cannot change the
     # decision; on a large graph they cost hours. Return the substitution routing
     # the probed path ends in, without evaluating any window.
-    if _indel_graph_memory_preflight_refuses(raw_graph, memory_limit)
+    if memory_preflight &&
+       _indel_graph_memory_preflight_refuses(raw_graph, memory_limit)
         return (
             graph = raw_graph,
             raw_weighted_graph = nothing,
@@ -5646,6 +5658,9 @@ function _improve_read_set_likelihood_impl(
     if substitution_memory_gated
         pass_decode_off = true
         pass_indel_telemetry[:substitution_decode_memory_gated] = true
+        @warn "iterative corrector: the memory limit turned decode off for this " *
+              "pass; reads get Stage 0 correction only." k memory_limit decision_reason = get(
+            pass_indel_telemetry, :decision_reason, nothing)
     end
     if verbose && adaptive_gated
         println("  Low-k decode gate (td-9h5r): hard-window gate non-discriminating " *
@@ -6001,10 +6016,19 @@ function _improve_read_set_likelihood_impl(
             @warn "iterative corrector: EVERY read failed to decode with a structural " *
                   "error (empty graph / alphabet-inference miss / config error) — the " *
                   "corrector is not running; 0 improvements is NOT 'nothing to fix'." total_reads structural_errors = struct_swallowed
+        elseif unk_swallowed == total_reads
+            @warn "iterative corrector: EVERY read was skipped as unkmerizable (an N " *
+                  "or IUPAC ambiguity code in each read); nothing was corrected this " *
+                  "pass." total_reads unkmerizable_reads = unk_swallowed
         elseif frac >= 0.5
             @warn "iterative corrector: high swallowed-decode fraction; many reads "*
             "passed through uncorrected (not conflated with 'no likelihood gain')." total_reads structural_errors=struct_swallowed unkmerizable_reads=unk_swallowed fraction=round(
                 frac, digits = 3)
+        elseif unk_swallowed / total_reads >= 0.1
+            @warn "iterative corrector: at least 10% of reads were skipped as " *
+                  "unkmerizable (N or IUPAC ambiguity codes) and pass through " *
+                  "uncorrected." total_reads unkmerizable_reads = unk_swallowed fraction = round(
+                unk_swallowed / total_reads, digits = 3)
         end
     end
 
