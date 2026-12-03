@@ -2824,23 +2824,28 @@ Test.@testset "Threaded window probes match serial probes in order" begin
     end
     config = Mycelia._indel_probe_config(indel_classifier_params(), :singlestrand)
     summary = Mycelia._indel_frontier_graph_summary(graph)
-    work_limit = 2_000
     pools(n) = [Mycelia._indel_frontier_set_pool(graph) for _ in 1:n]
     selected = collect(1:2:length(candidates))
-    serial = Mycelia._probe_indel_windows(graph, read_sequences, candidates,
-        selected, 3, config, :singlestrand, work_limit, summary, pools(1))
-    threaded = Mycelia._probe_indel_windows(graph, read_sequences, candidates,
-        selected, 3, config, :singlestrand, work_limit, summary, pools(4))
-    Test.@test length(serial) == length(selected)
-    Test.@test threaded == serial
-    Test.@test any(result -> result[2], serial)
-    Test.@test any(result -> !result[2], serial)
-    for (position, index) in enumerate(selected)
-        read_index, window = candidates[index]
-        Test.@test serial[position] == Mycelia._probe_indel_window_metric(graph,
-            read_sequences[read_index], window, 3, config, :singlestrand,
-            work_limit, summary)
+    admitted_flags = Bool[]
+    work_limit = 2_000
+    for limit in (40, 2_000, 1_000_000)
+        serial = Mycelia._probe_indel_windows(graph, read_sequences, candidates,
+            selected, 3, config, :singlestrand, limit, summary, pools(1))
+        threaded = Mycelia._probe_indel_windows(graph, read_sequences, candidates,
+            selected, 3, config, :singlestrand, limit, summary, pools(4))
+        Test.@test length(serial) == length(selected)
+        Test.@test threaded == serial
+        append!(admitted_flags, last.(serial))
+        for (position, index) in enumerate(selected)
+            read_index, window = candidates[index]
+            Test.@test serial[position] == Mycelia._probe_indel_window_metric(graph,
+                read_sequences[read_index], window, 3, config, :singlestrand,
+                limit, summary)
+        end
     end
+    # Both outcomes occur, so the comparison covers admitted and rejected windows.
+    Test.@test any(admitted_flags)
+    Test.@test !all(admitted_flags)
 
     # A failing probe surfaces its own exception, not a TaskFailedException.
     broken = copy(candidates)

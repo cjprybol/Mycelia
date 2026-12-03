@@ -155,8 +155,13 @@ Test.@testset "Consuming doublestrand conversion matches the copying conversion"
         copied = Mycelia.Rhizomorph.convert_to_doublestrand(singlestrand)
         # The copying conversion leaves its input unchanged.
         Test.@test qualmer_evidence_layout(singlestrand) == input_layout
+        # A second, identically built input (not `deepcopy`, which rebuilds each
+        # `Dict` by insertion and so changes table layouts).
+        consumed_input = Mycelia.Rhizomorph.build_qualmer_graph_singlestrand(
+            records, k; count_canonical = true)
+        Test.@test qualmer_evidence_layout(consumed_input) == input_layout
         consumed = Mycelia.Rhizomorph._convert_to_doublestrand(
-            deepcopy(singlestrand); consume_input = true)
+            consumed_input; consume_input = true)
         Test.@test qualmer_evidence_layout(consumed) == qualmer_evidence_layout(copied)
         Test.@test qualmer_evidence_layout(
             Mycelia.Rhizomorph.build_qualmer_graph_doublestrand(records, k)) ==
