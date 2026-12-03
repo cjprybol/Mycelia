@@ -2592,6 +2592,8 @@ Test.@testset "Graph-size lower bound refuses an indel memory fit without measur
         lower = Mycelia._indel_graph_memory_lower_bound(graph)
         measured = Mycelia._indel_graph_memory_bytes(graph)
         Test.@test 0 < lower < measured
+        # The bound tracks the walk closely; a loose bound would rarely fire.
+        Test.@test lower >= measured ÷ 2
         copied = deepcopy(graph)
         Test.@test Mycelia._indel_graph_memory_lower_bound(copied) == lower
         Mycelia.Rhizomorph.clean_corrector_graph!(copied; k = k)

@@ -3788,19 +3788,24 @@ A lower bound on `_indel_graph_memory_bytes(raw_graph)` (`Base.summarysize`)
 computed in one typed pass over the vertex and edge evidence, without the
 identity table `Base.summarysize` keeps for every object it visits.
 
-It sums the storage arrays (`slots`, `keys`, `vals`) of every evidence container
-of a full-evidence graph: each vertex's and edge's `evidence` dictionary, its
-per-dataset dictionaries, and the dictionary inside each per-observation `Set`.
-`Base.summarysize` charges every distinct reachable array at least its
-`Core.sizeof`. Everything else it charges (array headers, container and vertex
-structs, observation-ID strings, quality vectors, graph topology) is left out.
+It charges what `Base.summarysize` charges for the evidence of a full-evidence
+graph: for each dictionary (each vertex's and edge's `evidence` dictionary, its
+per-dataset dictionaries, and the dictionary inside each per-observation `Set`)
+the dictionary struct and its `slots`, `keys` and `vals` arrays, and for each
+quality evidence entry its quality vector(s). Arrays are charged their
+`Core.sizeof` plus, on Julia 1.10, the 40-byte header `Base.summarysize` adds
+(`_SUMMARYSIZE_VECTOR_HEADER_BYTES`; 0 on other versions, which only loosens the
+bound). Everything else (observation-ID strings, vertex and edge structs, the
+boxed entry copies `Base.summarysize` also charges, graph topology) is left out.
 Reduced vertex/edge types without an `evidence` field contribute 0.
 
-The bound holds when no two of these containers are the same object. An
-`evidence` dictionary reached twice is counted once. Below that level it is an
-assumption rather than a check: `add_evidence!` creates a fresh per-dataset
-dictionary and per-observation `Set` for each vertex and edge, and
-`_copy_evidence_data` and `deepcopy` copy them, so graphs from
+The bound holds when none of these containers or quality vectors is shared
+between two places in the graph. An `evidence` dictionary reached twice is
+counted once. Below that level it is an assumption rather than a check:
+`add_evidence!` creates a fresh per-dataset dictionary and per-observation `Set`
+for each vertex and edge, `build_qualmer_graph` slices a new quality vector for
+every entry, reverse-complement entries reverse into new vectors, and
+`_copy_evidence_data` and `deepcopy` copy the containers, so graphs from
 `build_qualmer_graph` and their copies satisfy it.
 """
 function _indel_graph_memory_lower_bound(raw_graph::MetaGraphsNext.MetaGraph)::Int
@@ -3828,14 +3833,37 @@ function _evidence_container_storage_bytes!(seen::Base.IdSet{Any}, data)::Int
         for entries in values(observations)
             entries isa Set || continue
             total += _dict_storage_bytes(entries.dict)
+            for entry in entries
+                total += _evidence_entry_payload_bytes(entry)
+            end
         end
     end
     return total
 end
 
-_dict_storage_bytes(dict::Dict)::Int = Int(Core.sizeof(dict.slots)) +
-                                       Int(Core.sizeof(dict.keys)) +
-                                       Int(Core.sizeof(dict.vals))
+# The per-array header `Base.summarysize` charges for a vector on Julia 1.10
+# (`4 * sizeof(Int) + 8`). Other versions lay arrays out differently; 0 keeps
+# the bound a bound there.
+const _SUMMARYSIZE_VECTOR_HEADER_BYTES =
+    VERSION < v"1.11" ? 4 * sizeof(Int) + 8 : 0
+
+_summarysize_vector_bytes(vector::AbstractVector)::Int =
+    _SUMMARYSIZE_VECTOR_HEADER_BYTES + Int(Core.sizeof(vector))
+
+_dict_storage_bytes(dict::Dict)::Int = Int(Core.sizeof(dict)) +
+                                       _summarysize_vector_bytes(dict.slots) +
+                                       _summarysize_vector_bytes(dict.keys) +
+                                       _summarysize_vector_bytes(dict.vals)
+
+_evidence_entry_payload_bytes(entry)::Int = 0
+_evidence_entry_payload_bytes(entry::Mycelia.Rhizomorph.QualityEvidenceEntry)::Int =
+    _summarysize_vector_bytes(entry.quality_scores)
+function _evidence_entry_payload_bytes(
+        entry::Mycelia.Rhizomorph.EdgeQualityEvidenceEntry,
+)::Int
+    return _summarysize_vector_bytes(entry.from_quality) +
+           _summarysize_vector_bytes(entry.to_quality)
+end
 
 """
     _indel_graph_bytes_prove_overflow(variants, graph_bytes_lower_bound, memory_limit) -> Bool
