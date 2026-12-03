@@ -665,4 +665,65 @@ Test.@testset "Iterative Assembly Tests" begin
         Test.@test FASTX.sequence(String, updated[end]) == "ATCGATCGATNGATCGATCG"
         Test.@test diag_batch.unkmerizable_reads[] == 1
     end
+
+    Test.@testset "IUPAC-coded DNA read is skipped, not read as protein" begin
+        # `detect_alphabet` labels a DNA read whose only non-ACGT letters are IUPAC
+        # codes that are also amino-acid letters (K, M, R, S, Y) as :AA. The
+        # simulated T4 reads carry such codes. On a DNA graph that read must take
+        # the same skip-and-count path as an N read; protein k-mers looked up in a
+        # DNA graph previously threw a MethodError (cmp on mismatched Kmer types)
+        # that aborted the threaded batch.
+        clean_seqs = [
+            "ATCGATCGATCGATCGATCG",
+            "TCGATCGATCGATCGATCGA",
+            "CGATCGATCGATCGATCGAT"
+        ]
+        clean_records = [FASTX.FASTQ.Record("clean$i", seq, repeat("I", length(seq)))
+                         for (i, seq) in enumerate(clean_seqs)]
+        k = 7
+        iupac_seq = "ATCGATCGATKGATCGATCG"
+        Test.@test Mycelia.detect_alphabet(iupac_seq) == :AA
+        iupac_read = FASTX.FASTQ.Record("with_k", iupac_seq, repeat("I", 20))
+        for mode in (:canonical, :doublestrand)
+            graph = Mycelia.Rhizomorph.build_qualmer_graph(
+                clean_records, k; dataset_id = "iupac", mode = mode)
+            Test.@test Mycelia._corrector_read_alphabet(graph, iupac_seq) == :DNA
+            Test.@test Mycelia._corrector_read_alphabet(graph, clean_seqs[1]) == :DNA
+
+            diag = Mycelia.CorrectorDiagnostics()
+            result = Mycelia.try_viterbi_path_improvement(
+                iupac_read, graph, k; graph_mode = mode, diagnostics = diag)
+            Test.@test result === nothing
+            Test.@test diag.unkmerizable_reads[] == 1
+            Test.@test diag.structural_errors[] == 0
+
+            diag_single = Mycelia.CorrectorDiagnostics()
+            improved_read,
+            was_improved = Mycelia.improve_read_likelihood(
+                iupac_read, graph, k; graph_mode = mode, diagnostics = diag_single)
+            Test.@test was_improved == false
+            Test.@test FASTX.sequence(String, improved_read) == iupac_seq
+            Test.@test diag_single.unkmerizable_reads[] == 1
+
+            mixed = vcat(clean_records, [iupac_read])
+            diag_batch = Mycelia.CorrectorDiagnostics()
+            # One read in four is unkmerizable: below the 50% swallowed warning,
+            # above the 10% unkmerizable one.
+            updated,
+            _ = Test.@test_logs (:warn,
+                r"at least 10% of reads were skipped as unkmerizable") match_mode=:any Mycelia.improve_read_set_likelihood(
+                mixed, graph, k; graph_mode = mode, diagnostics = diag_batch,
+                enable_parallel = true)
+            Test.@test length(updated) == length(mixed)
+            Test.@test FASTX.sequence(String, updated[end]) == iupac_seq
+            Test.@test diag_batch.unkmerizable_reads[] == 1
+
+            # A pass in which every read is unkmerizable says so in the log.
+            Test.@test_logs (:warn, r"EVERY read was skipped as unkmerizable") match_mode=:any Mycelia.improve_read_set_likelihood(
+                [iupac_read], graph, k; graph_mode = mode,
+                diagnostics = Mycelia.CorrectorDiagnostics(), enable_parallel = true)
+        end
+        # Graphs that are not nucleotide k-mer graphs keep content detection.
+        Test.@test Mycelia._corrector_read_alphabet(nothing, iupac_seq) == :AA
+    end
 end
