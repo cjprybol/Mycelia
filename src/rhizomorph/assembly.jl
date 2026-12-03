@@ -3118,6 +3118,11 @@ REUSE the corrector's final-pass qualmer graph instead of rebuilding an identica
 one from scratch. Given the same `graph`, `num_input_sequences`, and `config`
 this is a pure function of the graph structure, so a reused graph yields
 byte-identical contigs/N50/sequences.
+
+The graph in the returned `AssemblyResult` shares vertex and edge data objects
+with `graph`: it is `graph` itself without `graph_cleanup`, and a topology-only
+copy of it (`_copy_graph_topology`) with cleanup. Modifying evidence on the
+result therefore modifies the input graph too; `deepcopy` it first if needed.
 """
 function _qualmer_graph_to_assembly(graph, num_input_sequences::Int, config;
         graph_cleanup::Bool = false)

@@ -1736,9 +1736,13 @@ end
 A hash set of frontier cells for `_probe_indel_frontier` whose storage can be
 reused, so a probe does not allocate fresh tables for every read column.
 
-It reproduces `Base.Set{C}` on Julia 1.10 exactly: the same hash index and
-7-bit short hash, linear probing, `maxprobe` bookkeeping, tombstones, growth
-thresholds and rehash order. A set reset by `_reset_indel_frontier_set!` behaves
+It is written against Julia 1.10's `Base.Set{C}` internals and reproduces
+them exactly: the same hash index and 7-bit short hash, linear probing,
+`maxprobe` bookkeeping, tombstones, growth thresholds and rehash order. The test
+`indel_frontier_set_trace_matches` compares it with the running Julia's
+`Base.Set`. CI runs Julia 1.10 (lts) only, so equivalence with earlier probe
+telemetry is established on 1.10; on another Julia version, run that test before
+relying on it. A set reset by `_reset_indel_frontier_set!` behaves
 like a newly constructed `Set{C}()`, so after the same sequence of `push!` and
 `filter!` calls it iterates its cells in the same order. The probe's early exit
 on `work_limit` reports `edge_expansions` as counted up to the cell that crossed

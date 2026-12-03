@@ -332,6 +332,20 @@ Test.@testset "Vertex quality summaries match the per-position formula" begin
     Test.@test all(map(===, mean, expected_mean))
     Test.@test joint == expected_joint
 
+    # Per-position sums that differ and stay below the 255 cap, so the joint
+    # summary must keep the positions apart (the case above saturates at 255).
+    small = Mycelia.Rhizomorph.QualmerVertexData(Kmers.DNAKmer{3}("ACG"))
+    Mycelia.Rhizomorph.add_evidence!(small, "dataset_01", "read_a",
+        Mycelia.Rhizomorph.QualityEvidenceEntry(
+            1, Mycelia.Rhizomorph.Forward, UInt8[5, 10, 20] .+ 0x21))
+    Mycelia.Rhizomorph.add_evidence!(small, "dataset_01", "read_b",
+        Mycelia.Rhizomorph.QualityEvidenceEntry(
+            1, Mycelia.Rhizomorph.Forward, UInt8[1, 2, 3] .+ 0x21))
+    Test.@test Mycelia.Rhizomorph.get_vertex_joint_quality(small, "dataset_01") ==
+               UInt8[6, 12, 23]
+    Test.@test Mycelia.Rhizomorph.get_vertex_mean_quality(small, "dataset_01") ==
+               [3.0, 6.0, 11.5]
+
     bad = Mycelia.Rhizomorph.QualmerVertexData(kmer)
     Mycelia.Rhizomorph.add_evidence!(bad, "dataset_01", "read_bad",
         Mycelia.Rhizomorph.QualityEvidenceEntry(1, Mycelia.Rhizomorph.Forward,

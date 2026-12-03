@@ -2712,6 +2712,7 @@ Test.@testset "Corrector graph topology copy matches deepcopy" begin
     rng = StableRNGs.StableRNG(4012)
     raw = indel_topology_copy_fixture(rng)
     raw_layout = indel_graph_layout(raw)
+    raw_data = indel_graph_data_fingerprints(raw)
     Test.@test Graphs.ne(raw) > Graphs.nv(raw)  # branching fixture
 
     copied = Mycelia.Rhizomorph._copy_graph_topology(raw)
@@ -2733,6 +2734,9 @@ Test.@testset "Corrector graph topology copy matches deepcopy" begin
     Test.@test indel_graph_layout(copied) == indel_graph_layout(reference)
     # Cleaning the copy leaves the raw graph's topology and tables untouched.
     Test.@test indel_graph_layout(raw) == raw_layout
+    # ...and its vertex and edge data, which the copy shares: cleaning only
+    # deletes, so the evidence the raw graph reads is what it was before.
+    Test.@test indel_graph_data_fingerprints(raw) == raw_data
 
     # Soft-EM weights resolve identically on shared and deep-copied edges.
     accumulator = Mycelia.Rhizomorph.SoftEdgeWeightAccumulator()
@@ -2759,6 +2763,40 @@ Test.@testset "Corrector graph topology copy matches deepcopy" begin
         a.weight === b.weight && a.src_strand == b.src_strand &&
             a.dst_strand == b.dst_strand
     end
+
+    # Positive control for the data check above: evidence added through the copy
+    # changes the raw graph's fingerprint, because the data objects are shared.
+    # (Last in this testset because it modifies the fixture.)
+    label = first(MetaGraphsNext.labels(copied))
+    dataset, observations = first(copied[label].evidence)
+    entry = first(first(values(observations)))
+    Mycelia.Rhizomorph.add_evidence!(
+        copied[label], dataset, "topology_copy_control", entry)
+    Test.@test indel_graph_data_fingerprints(raw) != raw_data
+end
+
+"""
+Order-independent fingerprint of every vertex's and edge's evidence: observation
+counts plus a hash of each entry's field values, with vectors hashed by content.
+"""
+function indel_graph_data_fingerprints(graph)
+    entry_hash(entry) = hash(Tuple(
+        (value = getfield(entry, name); value isa AbstractVector ? Tuple(value) : value)
+        for name in fieldnames(typeof(entry))))
+    function fingerprint(data)
+        h = UInt(0)
+        for (dataset, observations) in data.evidence,
+            (observation, entries) in observations, entry in entries
+
+            h ⊻= hash((dataset, observation, entry_hash(entry)))
+        end
+        return (Mycelia.Rhizomorph.count_total_observations(data), h)
+    end
+    vertices = Dict(label => fingerprint(graph[label])
+                    for label in MetaGraphsNext.labels(graph))
+    edges = Dict(edge => fingerprint(graph[edge...])
+                 for edge in MetaGraphsNext.edge_labels(graph))
+    return (vertices, edges)
 end
 
 Test.@testset "A shared frontier set pool does not change probe metrics" begin
@@ -2860,4 +2898,113 @@ Test.@testset "Threaded window probes match serial probes in order" begin
     end
     Test.@test failure isa BoundsError
     Test.@test occursin("BoundsError", sprint(showerror, failure))
+
+    # Two failing windows in different tasks (positions 3 and 6 fall to tasks 3
+    # and 2 of 4): the earliest window's exception is the one rethrown, and it is
+    # logged with its own backtrace first.
+    two_broken = copy(candidates)
+    two_broken[3] = (2, 1:10)  # no read 2
+    two_broken[6] = (3, 1:10)  # no read 3
+    earliest = Test.@test_logs (:error, "Indel frontier probe failed") match_mode=:any begin
+        try
+            Mycelia._probe_indel_windows(graph, read_sequences, two_broken,
+                collect(eachindex(two_broken)), 3, config, :singlestrand,
+                work_limit, summary, pools(4))
+            nothing
+        catch exception
+            exception
+        end
+    end
+    Test.@test earliest isa BoundsError
+    Test.@test occursin("[2]", sprint(showerror, earliest))
+
+    # One pool shared by several tasks would let each probe reclaim the others'
+    # live sets; it is refused.
+    shared = Mycelia._indel_frontier_set_pool(graph)
+    shared_failure = try
+        Mycelia._probe_indel_windows(graph, read_sequences, candidates, selected,
+            3, config, :singlestrand, work_limit, summary, fill(shared, 4))
+        nothing
+    catch exception
+        exception
+    end
+    Test.@test shared_failure isa ArgumentError
+    Test.@test occursin("distinct frontier set pool per task",
+        sprint(showerror, shared_failure))
+end
+
+Test.@testset "Schedule probes: threaded equals serial, cleaned results map to their windows" begin
+    k = 7
+    sequence = Base.first(indel_classifier_de_bruijn_sequence(k), 400)
+    reads = FASTX.FASTQ.Record[
+        indel_classifier_fastq("mixed_long", Base.first(sequence, 200)),
+        indel_classifier_fastq("mixed_short", Base.first(sequence, 40)),
+    ]
+    graph = Mycelia.Rhizomorph.build_qualmer_graph(reads, k; mode = :singlestrand)
+    hard = Base.Set(MetaGraphsNext.labels(graph))
+    skip_flags = Base.fill(false, Base.length(reads))
+    params = indel_classifier_params()
+    calibration = Mycelia._evaluate_indel_frontier_schedule(
+        reads, graph, k, hard, skip_flags, params, :singlestrand)
+    works = Int[metric[:frontier_work] for metric in calibration.raw_metrics]
+    # Admit only the cheapest windows, so cleaning runs on the rest.
+    work_limit = minimum(works)
+    run_schedule(tasks) = Mycelia._evaluate_indel_frontier_schedule(
+        reads, graph, k, hard, skip_flags, params, :singlestrand;
+        work_limit = work_limit, probe_tasks = tasks)
+    serial = run_schedule(1)
+    threaded = run_schedule(4)
+    for field in (:window_sources, :raw_metrics, :cleaned_metrics, :raw_causes,
+        :cleaned_causes, :decision_reason, :graph_source, :admitted_windows,
+        :rejected_windows, :raw_evaluated, :cleaned_evaluated)
+        Test.@test getproperty(threaded, field) == getproperty(serial, field)
+    end
+
+    # Fixture check: a window is rejected after an admitted one, so a cleaned
+    # result's position in the cleaned pass differs from its candidate index.
+    admitted = Bool[metric[:admitted] for metric in serial.raw_metrics]
+    Test.@test any(admitted)
+    first_admitted = findfirst(admitted)
+    Test.@test any(!, admitted[(first_admitted + 1):end])
+    Test.@test serial.cleaned_evaluated == count(!, admitted)
+    Test.@test length(serial.cleaned_metrics) == serial.cleaned_evaluated
+
+    # Each cleaned metric is the probe of the window it is stamped with.
+    candidates, read_sequences = Mycelia._indel_candidate_windows(
+        reads, k, hard, skip_flags, :singlestrand)
+    cleaned = Mycelia.Rhizomorph._copy_graph_topology(graph)
+    Mycelia._clean_indel_frontier_graph!(cleaned, k)
+    config = Mycelia._indel_probe_config(params, :singlestrand)
+    summary = Mycelia._indel_frontier_graph_summary(cleaned)
+    stamped = (:read_index, :window_start, :window_stop, :admitted)
+    for metric in serial.cleaned_metrics
+        window = metric[:window_start]:metric[:window_stop]
+        direct, direct_admitted = Mycelia._probe_indel_window_metric(cleaned,
+            read_sequences[metric[:read_index]], window, k, config, :singlestrand,
+            work_limit, summary)
+        Test.@test filter(entry -> !(first(entry) in stamped), metric) == direct
+        Test.@test metric[:admitted] == direct_admitted
+    end
+end
+
+Test.@testset "Exact indel memory-fit rule on given readings" begin
+    # (variants - 1) * graph_bytes <= memory_limit - live_bytes, and never when
+    # the live heap alone exceeds the limit.
+    Test.@test Mycelia._indel_graph_bytes_fit(10, 2, 0, 10)
+    Test.@test !Mycelia._indel_graph_bytes_fit(10, 2, 1, 10)
+    Test.@test Mycelia._indel_graph_bytes_fit(10, 4, 70, 100)
+    Test.@test !Mycelia._indel_graph_bytes_fit(10, 4, 71, 100)
+    Test.@test Mycelia._indel_graph_bytes_fit(10, 1, 100, 100)
+    Test.@test !Mycelia._indel_graph_bytes_fit(0, 1, 101, 100)
+    Test.@test !Mycelia._indel_graph_bytes_fit(typemax(Int), 3, 0, typemax(Int) - 1)
+
+    # Through the wrapper: with a limit below the live heap the shortcut cannot
+    # admit, and even a zero graph size does not rescue the fit.
+    k = 7
+    read = indel_classifier_fastq("exact_fit",
+        first(indel_classifier_de_bruijn_sequence(k), 80))
+    graph = Mycelia.Rhizomorph.build_qualmer_graph(
+        FASTX.FASTQ.Record[read], k; mode = :singlestrand)
+    Test.@test !Mycelia._indel_graph_variants_fit_memory(
+        graph, 2, 1; measure_graph_bytes = _ -> 0)
 end

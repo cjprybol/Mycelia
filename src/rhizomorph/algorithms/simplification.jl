@@ -1728,6 +1728,13 @@ can resemble sequencing-error debris and is not ruled out by structure alone.
 # Returns
 - `Dict{String,Any}`: cleanup telemetry (vertices before/after, tips removed,
   bubbles collapsed, components pruned, component vertices removed).
+
+# Data contract
+Cleaning only deletes vertices and edges; it never modifies a vertex's or edge's
+data object. Callers rely on this: the iterative corrector and
+`_qualmer_graph_to_assembly` clean a [`_copy_graph_topology`](@ref) copy, which
+shares those data objects with the original graph. A cleaning step that merged
+or rewrote evidence would silently change the original as well.
 """
 function clean_corrector_graph!(graph::MetaGraphsNext.MetaGraph;
         k::Int = 21,
