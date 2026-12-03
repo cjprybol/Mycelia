@@ -541,6 +541,15 @@ end
 
 # === Per-cell row ===
 
+"""
+    per_pass_string(values) -> String
+
+Per-pass corrector fractions as one TSV-safe field: the values in pass order,
+`;`-separated, unrounded (`""` when the corrector ran no pass).
+"""
+per_pass_string(values::AbstractVector{<:Real})::String =
+    join((string(Float64(value)) for value in values), ";")
+
 const METRIC_KEYS = (:NGA50, :genome_fraction, :misassemblies, :duplication_ratio,
     :largest_contig, :N50, :total_length, :quast_contigs)
 
@@ -557,7 +566,8 @@ function cell_row(cell, context; phase::Symbol, status::AbstractString,
         reassembly_k = missing, reassembly_k_policy = missing,
         reused_from_cell_id = missing, n_contigs = missing, contigs_ge_min = missing,
         quast_min_contig = missing, metrics = empty_metrics(), nga50_status = missing,
-        corrected_survival_status = missing,
+        corrected_survival_status = missing, decode_fraction = missing,
+        decode_fraction_per_pass = missing, skip_fraction_per_pass = missing,
         wall_seconds = missing, peak_rss_bytes = missing, peak_rss_method = missing,
         error_message = missing)
     rs = read_set_of(cell)
@@ -580,7 +590,8 @@ function cell_row(cell, context; phase::Symbol, status::AbstractString,
         reassembly_k_policy, reused_from_cell_id,
         n_reads = context.n_reads, read_bases = context.read_bases,
         n_contigs, contigs_ge_min, quast_min_contig, metric_values...,
-        nga50_status, corrected_survival_status, status = String(status),
+        nga50_status, corrected_survival_status, decode_fraction,
+        decode_fraction_per_pass, skip_fraction_per_pass, status = String(status),
         error_rate_estimate_diagnostic = context.error_rate_estimate_diagnostic,
         wall_seconds, peak_rss_bytes, peak_rss_method, error_message,
         mycelia_git_sha = context.mycelia_git_sha, git_dirty = context.git_dirty,

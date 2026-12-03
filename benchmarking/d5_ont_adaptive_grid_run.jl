@@ -363,11 +363,21 @@ function assemble_cell(cell, k::Int, records, ref, cell_dir, context; phase::Sym
         () -> Mycelia.Rhizomorph.assemble_genome(records; kwargs...))
     result = measured.value
     reassembly_k = missing
+    # Corrector telemetry, :iterative only. Indexed directly: a missing key means
+    # the assembler no longer reports it, which must fail loudly, not record NA.
+    decode_fraction = missing
+    decode_fraction_per_pass = missing
+    skip_fraction_per_pass = missing
     if iterative
         reassembly_k = result.assembly_stats["reassembly_k"]
         reassembly_k == k ||
             error("reassembly_k=$(reassembly_k) != requested k=$(k) under " *
                   "reassembly_k_policy=:fixed; the comparator rung is not fixed")
+        decode_fraction = result.assembly_stats["decode_fraction"]
+        decode_fraction_per_pass = D5OntAdaptiveGridDriver.per_pass_string(
+            result.assembly_stats["decode_fraction_per_pass"])
+        skip_fraction_per_pass = D5OntAdaptiveGridDriver.per_pass_string(
+            result.assembly_stats["skip_fraction_per_pass"])
     end
 
     contigs_path = joinpath(cell_dir, "contigs.fasta")
@@ -423,6 +433,7 @@ function assemble_cell(cell, k::Int, records, ref, cell_dir, context; phase::Sym
         n_contigs = stats.n, contigs_ge_min = stats.n_ge_min,
         quast_min_contig = min_contig, metrics, nga50_status,
         corrected_survival_status = corrected_status, error_message = quast_error,
+        decode_fraction, decode_fraction_per_pass, skip_fraction_per_pass,
         wall_seconds = round(measured.wall_seconds; digits = 3),
         peak_rss_bytes = measured.peak_rss_bytes, peak_rss_method = measured.method,
         row_kwargs...)
@@ -713,6 +724,9 @@ function reuse_row(root, cell, plan, context, row_kwargs)
         contigs_ge_min = src["contigs_ge_min"], quast_min_contig = src["quast_min_contig"],
         metrics, nga50_status = src["nga50_status"],
         corrected_survival_status = get(src, "corrected_survival_status", missing),
+        decode_fraction = get(src, "decode_fraction", missing),
+        decode_fraction_per_pass = get(src, "decode_fraction_per_pass", missing),
+        skip_fraction_per_pass = get(src, "skip_fraction_per_pass", missing),
         wall_seconds = src["wall_seconds"], peak_rss_bytes = src["peak_rss_bytes"],
         peak_rss_method = src["peak_rss_method"], row_kwargs...)
 end
