@@ -3788,26 +3788,40 @@ function _probe_indel_windows(
             throw(interruption.task.exception)
         rethrow()
     end
+    chosen = _indel_probe_failure_to_throw(failures)
+    chosen === nothing && return results
+    position, exception, backtrace = chosen
+    # Recovery code dispatches on these types, so they pass through bare and
+    # unlogged. Others are logged with the probe's own backtrace first.
+    if !(exception isa OutOfMemoryError || exception isa InterruptException ||
+         exception isa BioSequences.EncodeError)
+        read_index, window = candidates[selected[position]]
+        logged = backtrace === nothing ? exception : (exception, backtrace)
+        @error "Indel frontier probe failed" read_index window exception=logged
+    end
+    throw(exception)
+end
+
+"""
+    _indel_probe_failure_to_throw(failures) -> Union{Nothing, Tuple}
+
+Pick the probe failure `_probe_indel_windows` rethrows from the per-position
+records (`nothing`, a bare exception, or `(exception, backtrace)`): an
+`InterruptException` at any position first, otherwise the earliest failure.
+Returns `(position, exception, backtrace_or_nothing)`, or `nothing` when no
+probe failed.
+"""
+function _indel_probe_failure_to_throw(failures::AbstractVector)
     unpack(failure) = failure isa Tuple ? failure : (failure, nothing)
     interrupted = findfirst(
         failure -> failure !== nothing &&
                    first(unpack(failure)) isa InterruptException,
         failures)
-    interrupted === nothing || throw(first(unpack(failures[interrupted])))
-    for (position, failure) in enumerate(failures)
-        failure === nothing && continue
-        exception, backtrace = unpack(failure)
-        # Recovery code dispatches on these types, so they pass through bare and
-        # unlogged. Others are logged with the probe's own backtrace first.
-        if !(exception isa OutOfMemoryError ||
-             exception isa BioSequences.EncodeError)
-            read_index, window = candidates[selected[position]]
-            logged = backtrace === nothing ? exception : (exception, backtrace)
-            @error "Indel frontier probe failed" read_index window exception=logged
-        end
-        throw(exception)
-    end
-    return results
+    position = interrupted === nothing ?
+               findfirst(!isnothing, failures) : interrupted
+    position === nothing && return nothing
+    exception, backtrace = unpack(failures[position])
+    return (position, exception, backtrace)
 end
 
 function _evaluate_indel_frontier_schedule(

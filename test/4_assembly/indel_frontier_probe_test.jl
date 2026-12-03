@@ -2984,29 +2984,45 @@ Test.@testset "Threaded window probes match serial probes in order" begin
     end
     Test.@test oom isa OutOfMemoryError
 
-    # An interrupt wins over an earlier window's failure: position 3 (task 3)
-    # runs out of memory and position 6 (task 2) is interrupted.
-    mixed = copy(candidates)
-    mixed[3] = (2, 1:10)
-    mixed[6] = (3, 1:10)
-    interrupted = try
-        Mycelia._probe_indel_windows(graph, failing, mixed,
-            collect(eachindex(mixed)), 3, config, :singlestrand, work_limit,
-            summary, pools(4))
-        nothing
-    catch exception
-        exception
+    # An interrupt in one task reaches the caller bare and unlogged.
+    interrupt_broken = copy(candidates)
+    interrupt_broken[6] = (3, 1:10)
+    interrupted = Test.@test_logs begin
+        try
+            Mycelia._probe_indel_windows(graph, failing, interrupt_broken,
+                collect(eachindex(interrupt_broken)), 3, config, :singlestrand,
+                work_limit, summary, pools(4))
+            nothing
+        catch exception
+            exception
+        end
     end
     Test.@test interrupted isa InterruptException
+
+    # Which recorded failure is rethrown. Whether tasks reach a later window
+    # after an earlier one fails depends on timing, so the choice is tested on
+    # constructed records rather than through the threads.
+    trace = backtrace()
+    Test.@test Mycelia._indel_probe_failure_to_throw(Any[nothing, nothing]) === nothing
+    chosen = Mycelia._indel_probe_failure_to_throw(Any[nothing,
+        (BoundsError([1], 2), trace), nothing, ArgumentError("later")])
+    Test.@test chosen[1] == 2 && chosen[2] isa BoundsError && chosen[3] === trace
+    # An interrupt wins over an earlier failure; a bare record has no backtrace.
+    chosen = Mycelia._indel_probe_failure_to_throw(Any[nothing,
+        (OutOfMemoryError(), trace), nothing, InterruptException()])
+    Test.@test chosen[1] == 4 && chosen[2] isa InterruptException
+    Test.@test chosen[3] === nothing
 end
 
 Test.@testset "Schedule probes: threaded equals serial, cleaned results map to their windows" begin
     k = 7
     sequence = Base.first(indel_classifier_de_bruijn_sequence(k), 400)
-    # Short read first: its cheap windows precede the long read's costly ones,
-    # so a budget can admit an early window and reject a later one.
+    # Short read first: its cheap window precedes the two long reads' costly
+    # ones, so a budget admits the early window and rejects both later ones,
+    # and the cleaned pass probes two windows on separate tasks.
     reads = FASTX.FASTQ.Record[
         indel_classifier_fastq("mixed_short", Base.first(sequence, 40)),
+        indel_classifier_fastq("mixed_long_2", sequence[201:400]),
         indel_classifier_fastq("mixed_long", Base.first(sequence, 200)),
     ]
     graph = Mycelia.Rhizomorph.build_qualmer_graph(reads, k; mode = :singlestrand)
@@ -3040,8 +3056,10 @@ Test.@testset "Schedule probes: threaded equals serial, cleaned results map to t
     first_admitted = findfirst(admitted)
     Test.@test any(!, admitted[(first_admitted + 1):end])
     Test.@test serial.cleaned_evaluated == count(!, admitted)
-    # At least two cleaned windows, so the cleaned pass runs on several tasks.
+    # At least two cleaned windows, so the cleaned pass runs on several tasks,
+    # and their metrics differ, so a mix-up between them would be caught below.
     Test.@test serial.cleaned_evaluated >= 2
+    Test.@test allunique([metric[:frontier_work] for metric in serial.cleaned_metrics])
     Test.@test length(serial.cleaned_metrics) == serial.cleaned_evaluated
 
     # Each cleaned metric is the probe of the window it is stamped with.
