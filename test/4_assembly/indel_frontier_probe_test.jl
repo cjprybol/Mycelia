@@ -2947,8 +2947,12 @@ Test.@testset "Schedule probes: threaded equals serial, cleaned results map to t
     calibration = Mycelia._evaluate_indel_frontier_schedule(
         reads, graph, k, hard, skip_flags, params, :singlestrand)
     works = Int[metric[:frontier_work] for metric in calibration.raw_metrics]
-    # Admit only the cheapest windows, so cleaning runs on the rest.
-    work_limit = minimum(works)
+    # Budget at the first window that costs less than some later window, so that
+    # window is admitted and a later, costlier one is rejected and cleaned.
+    pivot = findfirst(i -> works[i] < maximum(works[(i + 1):end]),
+        1:(length(works) - 1))
+    Test.@test pivot !== nothing
+    work_limit = works[pivot]
     run_schedule(tasks) = Mycelia._evaluate_indel_frontier_schedule(
         reads, graph, k, hard, skip_flags, params, :singlestrand;
         work_limit = work_limit, probe_tasks = tasks)
