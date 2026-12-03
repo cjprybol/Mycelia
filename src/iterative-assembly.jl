@@ -4108,7 +4108,11 @@ function _evaluate_indel_frontier_schedule_impl(
     # `_indel_graph_memory_preflight_refuses`), the probes below cannot change the
     # decision; on a large graph they cost hours. Return the substitution routing
     # the probed path ends in, without evaluating any window.
-    if _indel_graph_memory_preflight_refuses(raw_graph, memory_limit)
+    _twmi_t = _twmi_t0()
+    _twmi_pre = _indel_graph_memory_preflight_refuses(raw_graph, memory_limit)
+    _twmi_rec!("C_preflight", _twmi_t)
+    if _twmi_pre
+        _twmi_count!("preflight_refusals", 1)
         return (
             graph = raw_graph,
             raw_weighted_graph = nothing,
