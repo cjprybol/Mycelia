@@ -550,6 +550,44 @@ Per-pass corrector fractions as one TSV-safe field: the values in pass order,
 per_pass_string(values::AbstractVector{<:Real})::String =
     join((string(Float64(value)) for value in values), ";")
 
+const CORRECTOR_TELEMETRY_KEYS = (:n_corrector_passes, :decode_fraction,
+    :decode_fraction_per_pass, :skip_fraction_per_pass, :memory_gated_per_pass)
+
+"""Corrector telemetry for cells that ran no `:iterative` correction."""
+const EMPTY_CORRECTOR_TELEMETRY = NamedTuple{CORRECTOR_TELEMETRY_KEYS}(
+    ntuple(_ -> missing, length(CORRECTOR_TELEMETRY_KEYS)))
+
+"""
+    corrector_telemetry(assembly_stats) -> NamedTuple
+
+Per-pass telemetry of an `:iterative` assembly, keyed by
+`CORRECTOR_TELEMETRY_KEYS`. A pass's decode fraction is 0 whenever decode was off
+in it, for any reason: the memory gate, the density gate, the k floor, or no read
+left to decode. `memory_gated_per_pass` (`1`/`0`, from the per-pass rung
+telemetry) marks the passes where the memory gate was the reason.
+`n_corrector_passes` shows a ladder cut short. With zero passes the mean decode
+fraction is `missing` (the assembler's `0.0` default is not a measurement) and the
+per-pass fields are `"none"`, so they never read back as missing. A key the
+assembler did not report, or per-pass lists of different lengths, raise an error.
+"""
+function corrector_telemetry(stats::AbstractDict)::NamedTuple
+    decode = stats["decode_fraction_per_pass"]
+    skip = stats["skip_fraction_per_pass"]
+    rungs = stats["indel_rung_telemetry"]
+    n_passes = length(decode)
+    length(skip) == n_passes == length(rungs) || error(
+        "corrector per-pass telemetry lengths differ: decode $(n_passes), " *
+        "skip $(length(skip)), rung telemetry $(length(rungs))")
+    gated = [Bool(rung[:substitution_decode_memory_gated]) for rung in rungs]
+    field(text) = n_passes == 0 ? "none" : text
+    return NamedTuple{CORRECTOR_TELEMETRY_KEYS}((
+        n_passes,
+        n_passes == 0 ? missing : Float64(stats["decode_fraction"]),
+        field(per_pass_string(decode)),
+        field(per_pass_string(skip)),
+        field(join((gate ? "1" : "0" for gate in gated), ";"))))
+end
+
 const METRIC_KEYS = (:NGA50, :genome_fraction, :misassemblies, :duplication_ratio,
     :largest_contig, :N50, :total_length, :quast_contigs)
 
@@ -566,8 +604,9 @@ function cell_row(cell, context; phase::Symbol, status::AbstractString,
         reassembly_k = missing, reassembly_k_policy = missing,
         reused_from_cell_id = missing, n_contigs = missing, contigs_ge_min = missing,
         quast_min_contig = missing, metrics = empty_metrics(), nga50_status = missing,
-        corrected_survival_status = missing, decode_fraction = missing,
-        decode_fraction_per_pass = missing, skip_fraction_per_pass = missing,
+        corrected_survival_status = missing, n_corrector_passes = missing,
+        decode_fraction = missing, decode_fraction_per_pass = missing,
+        skip_fraction_per_pass = missing, memory_gated_per_pass = missing,
         wall_seconds = missing, peak_rss_bytes = missing, peak_rss_method = missing,
         error_message = missing)
     rs = read_set_of(cell)
@@ -590,8 +629,9 @@ function cell_row(cell, context; phase::Symbol, status::AbstractString,
         reassembly_k_policy, reused_from_cell_id,
         n_reads = context.n_reads, read_bases = context.read_bases,
         n_contigs, contigs_ge_min, quast_min_contig, metric_values...,
-        nga50_status, corrected_survival_status, decode_fraction,
-        decode_fraction_per_pass, skip_fraction_per_pass, status = String(status),
+        nga50_status, corrected_survival_status, n_corrector_passes,
+        decode_fraction, decode_fraction_per_pass, skip_fraction_per_pass,
+        memory_gated_per_pass, status = String(status),
         error_rate_estimate_diagnostic = context.error_rate_estimate_diagnostic,
         wall_seconds, peak_rss_bytes, peak_rss_method, error_message,
         mycelia_git_sha = context.mycelia_git_sha, git_dirty = context.git_dirty,
