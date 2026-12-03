@@ -742,6 +742,9 @@ function _decode_observation_bounds(
 end
 
 function _normalize_viterbi_alphabet(alphabet::Symbol)::Symbol
+    # Already-normalized symbols map to themselves; skip the string round trip
+    # (this runs once per emission call).
+    alphabet in (:DNA, :RNA, :AA, :TEXT) && return alphabet
     normalized = Symbol(uppercase(String(alphabet)))
     if !(normalized in (:DNA, :RNA, :AA, :TEXT))
         throw(ArgumentError("unsupported Viterbi correction alphabet: $alphabet"))
@@ -750,7 +753,11 @@ function _normalize_viterbi_alphabet(alphabet::Symbol)::Symbol
 end
 
 function _normalize_viterbi_strand_mode(strand_mode::Symbol)::Symbol
-    normalized = Symbol(lowercase(String(strand_mode)))
+    # Lowercase symbols are their own `lowercase` image; skip the string round
+    # trip for the common spellings.
+    normalized = strand_mode in
+                 (:auto, :singlestrand, :single, :doublestrand, :double, :canonical) ?
+                 strand_mode : Symbol(lowercase(String(strand_mode)))
     if normalized in (:auto, :singlestrand, :single)
         return normalized == :auto ? :auto : :singlestrand
     elseif normalized in (:doublestrand, :double)
@@ -1763,7 +1770,7 @@ end
 
 function _IndelFrontierCellSet{C}() where {C}
     set = _IndelFrontierCellSet{C}(
-        UInt8[], C[], UInt[], UInt8[], C[], UInt[], 0, 0, 0, 1, 0)
+        UInt8[], C[], UInt[], UInt8[], C[], UInt[], 0, 0, 0, 16, 0)
     return _reset_indel_frontier_set!(set)
 end
 
@@ -1805,7 +1812,7 @@ function _reset_indel_frontier_set!(set::_IndelFrontierCellSet)::_IndelFrontierC
     set.table_size = 16
     set.count = 0
     set.ndel = 0
-    set.idxfloor = 1
+    set.idxfloor = 16  # as `Dict{K,V}()`; insertions lower it
     set.maxprobe = 0
     return set
 end
