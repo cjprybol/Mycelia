@@ -341,6 +341,57 @@ Test.@testset "D5 grid driver" begin
         Test.@test msg !== nothing && occursin("23-rung ladder", msg)
         Test.@test first(D5OntAdaptiveGridDriver.cell_row_columns()) == "cell_id"
         Test.@test "NGA50" in D5OntAdaptiveGridDriver.cell_row_columns()
+        for column in String.(D5OntAdaptiveGridDriver.CORRECTOR_TELEMETRY_KEYS)
+            Test.@test column in D5OntAdaptiveGridDriver.cell_row_columns()
+        end
+    end
+
+    Test.@testset "per-pass corrector fractions: one unrounded field, pass order" begin
+        Test.@test D5OntAdaptiveGridDriver.per_pass_string([0.125, 0.0, 1.0]) ==
+                   "0.125;0.0;1.0"
+        Test.@test D5OntAdaptiveGridDriver.per_pass_string(Float64[]) == ""
+        Test.@test D5OntAdaptiveGridDriver.per_pass_string([1, 0]) == "1.0;0.0"
+        third = 1 / 3
+        Test.@test parse.(Float64, split(
+            D5OntAdaptiveGridDriver.per_pass_string([third]), ";")) == [third]
+    end
+
+    Test.@testset "corrector telemetry: memory gate marked, zero passes explicit" begin
+        rung(gated) = Dict{Symbol, Any}(:substitution_decode_memory_gated => gated,
+            :k => 21)
+        stats = Dict{String, Any}("decode_fraction" => 0.25,
+            "decode_fraction_per_pass" => [0.5, 0.0, 0.0],
+            "skip_fraction_per_pass" => [0.5, 1.0, 1.0],
+            "indel_rung_telemetry" => [rung(false), rung(true), rung(false)])
+        t = D5OntAdaptiveGridDriver.corrector_telemetry(stats)
+        Test.@test keys(t) == D5OntAdaptiveGridDriver.CORRECTOR_TELEMETRY_KEYS
+        Test.@test t.n_corrector_passes == 3
+        Test.@test t.decode_fraction == 0.25
+        Test.@test t.decode_fraction_per_pass == "0.5;0.0;0.0"
+        Test.@test t.skip_fraction_per_pass == "0.5;1.0;1.0"
+        # Passes 2 and 3 both decoded nothing; only pass 2 was the memory gate.
+        Test.@test t.memory_gated_per_pass == "0;1;0"
+
+        # Zero passes: no made-up mean, and an explicit token, not an empty field.
+        empty_stats = Dict{String, Any}("decode_fraction" => 0.0,
+            "decode_fraction_per_pass" => Float64[], "skip_fraction_per_pass" => Float64[],
+            "indel_rung_telemetry" => Dict{Symbol, Any}[])
+        z = D5OntAdaptiveGridDriver.corrector_telemetry(empty_stats)
+        Test.@test z.n_corrector_passes == 0
+        Test.@test ismissing(z.decode_fraction)
+        Test.@test z.decode_fraction_per_pass == "none"
+        Test.@test z.skip_fraction_per_pass == "none"
+        Test.@test z.memory_gated_per_pass == "none"
+
+        mismatched = merge(stats, Dict{String, Any}("skip_fraction_per_pass" => [0.5]))
+        msg = error_message(() -> D5OntAdaptiveGridDriver.corrector_telemetry(mismatched))
+        Test.@test msg !== nothing && occursin("lengths differ", msg)
+        unreported = delete!(copy(stats), "decode_fraction_per_pass")
+        msg = error_message(() -> D5OntAdaptiveGridDriver.corrector_telemetry(unreported))
+        Test.@test msg !== nothing && occursin("decode_fraction_per_pass", msg)
+
+        Test.@test all(ismissing,
+            values(D5OntAdaptiveGridDriver.EMPTY_CORRECTOR_TELEMETRY))
     end
 
     Test.@testset "assembler cap: k > 64 is infeasible, recorded explicitly" begin
@@ -376,7 +427,8 @@ Test.@testset "D5 grid driver" begin
                 slurm_job_id = missing)
             row = D5OntAdaptiveGridDriver.cell_row(cell, context; phase = :A,
                 status = D5OntAdaptiveGridDriver.STATUS_OK, metrics = m,
-                nga50_status = "censored_partial_alignment")
+                nga50_status = "censored_partial_alignment", decode_fraction = 0.25,
+                decode_fraction_per_pass = "0.5;0.0", skip_fraction_per_pass = "0.1;0.9")
             Test.@test ismissing(row.NGA50)
             ckpt = joinpath(dir, "cell_result.json")
             D5OntAdaptiveGridDriver.save_json_atomically(ckpt,
@@ -386,6 +438,9 @@ Test.@testset "D5 grid driver" begin
             Test.@test ismissing(back["NGA50"])
             Test.@test back["genome_fraction"] == 21.5
             Test.@test back["cell_id"] == D5OntAdaptiveGridDriver.cell_id(cell)
+            Test.@test back["decode_fraction"] == 0.25
+            Test.@test back["decode_fraction_per_pass"] == "0.5;0.0"
+            Test.@test back["skip_fraction_per_pass"] == "0.1;0.9"
 
             big = first(filter(c -> c.stratum === :validation && c.k_policy == 101,
                 D5OntAdaptiveGridDriver.ont_cells()))

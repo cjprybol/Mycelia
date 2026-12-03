@@ -369,6 +369,10 @@ function assemble_cell(cell, k::Int, records, ref, cell_dir, context; phase::Sym
             error("reassembly_k=$(reassembly_k) != requested k=$(k) under " *
                   "reassembly_k_policy=:fixed; the comparator rung is not fixed")
     end
+    # Errors when the assembler stops reporting a key, rather than recording NA.
+    telemetry = iterative ?
+                D5OntAdaptiveGridDriver.corrector_telemetry(result.assembly_stats) :
+                D5OntAdaptiveGridDriver.EMPTY_CORRECTOR_TELEMETRY
 
     contigs_path = joinpath(cell_dir, "contigs.fasta")
     open(contigs_path, "w") do io
@@ -423,6 +427,7 @@ function assemble_cell(cell, k::Int, records, ref, cell_dir, context; phase::Sym
         n_contigs = stats.n, contigs_ge_min = stats.n_ge_min,
         quast_min_contig = min_contig, metrics, nga50_status,
         corrected_survival_status = corrected_status, error_message = quast_error,
+        telemetry...,
         wall_seconds = round(measured.wall_seconds; digits = 3),
         peak_rss_bytes = measured.peak_rss_bytes, peak_rss_method = measured.method,
         row_kwargs...)
@@ -713,6 +718,9 @@ function reuse_row(root, cell, plan, context, row_kwargs)
         contigs_ge_min = src["contigs_ge_min"], quast_min_contig = src["quast_min_contig"],
         metrics, nga50_status = src["nga50_status"],
         corrected_survival_status = get(src, "corrected_survival_status", missing),
+        # Checkpoints written before these columns existed give missing.
+        (key => get(src, String(key), missing)
+         for key in D5OntAdaptiveGridDriver.CORRECTOR_TELEMETRY_KEYS)...,
         wall_seconds = src["wall_seconds"], peak_rss_bytes = src["peak_rss_bytes"],
         peak_rss_method = src["peak_rss_method"], row_kwargs...)
 end

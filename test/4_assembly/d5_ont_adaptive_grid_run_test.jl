@@ -94,9 +94,13 @@ Test.@testset "D5 grid runner" begin
             adaptive = first(filter(c -> c.technology === :ont,
                 D5OntAdaptiveGridDriver.phase_b_cells()))
             source_cell = merge(adaptive, (; k_policy = 21))
+            telemetry = (; n_corrector_passes = 2, decode_fraction = 0.25,
+                decode_fraction_per_pass = "0.5;0.0",
+                skip_fraction_per_pass = "0.5;1.0", memory_gated_per_pass = "0;1")
             save_row(root,
                 row_for(source_cell; nga50 = missing,
-                    nga50_status = "censored_partial_alignment", n_contigs = 40))
+                    nga50_status = "censored_partial_alignment", n_contigs = 40,
+                    telemetry...))
             plan = (; k_star = 21,
                 reuse_cell_id = D5OntAdaptiveGridDriver.cell_id(source_cell))
             reused = reuse_row(root, adaptive, plan, CTX, (; tau = 0.8, tau_hat = 0.6))
@@ -106,6 +110,19 @@ Test.@testset "D5 grid runner" begin
             Test.@test reused.reused_from_cell_id == plan.reuse_cell_id
             Test.@test reused.k_selected == 21 && reused.tau == 0.8
             Test.@test reused.policy_level == "adaptive"
+            for key in D5OntAdaptiveGridDriver.CORRECTOR_TELEMETRY_KEYS
+                Test.@test getproperty(reused, key) == getproperty(telemetry, key)
+            end
+            # A checkpoint written before the telemetry columns existed.
+            legacy = D5OntAdaptiveGridDriver.row_to_json(row_for(source_cell))
+            for key in D5OntAdaptiveGridDriver.CORRECTOR_TELEMETRY_KEYS
+                delete!(legacy, String(key))
+            end
+            D5OntAdaptiveGridDriver.save_json_atomically(
+                joinpath(root, "cells", plan.reuse_cell_id, "cell_result.json"), legacy)
+            from_legacy = reuse_row(root, adaptive, plan, CTX, (;))
+            Test.@test all(key -> ismissing(getproperty(from_legacy, key)),
+                D5OntAdaptiveGridDriver.CORRECTOR_TELEMETRY_KEYS)
             save_row(root, row_for(source_cell; status = "error", nga50 = missing,
                 nga50_status = missing))
             msg = error_message(() -> reuse_row(root, adaptive, plan, CTX, (;)))
