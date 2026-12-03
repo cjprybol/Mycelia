@@ -707,8 +707,11 @@ Test.@testset "Iterative Assembly Tests" begin
 
             mixed = vcat(clean_records, [iupac_read])
             diag_batch = Mycelia.CorrectorDiagnostics()
+            # One read in four is unkmerizable: below the 50% swallowed warning,
+            # above the 10% unkmerizable one.
             updated,
-            _ = Mycelia.improve_read_set_likelihood(
+            _ = Test.@test_logs (:warn,
+                r"at least 10% of reads were skipped as unkmerizable") match_mode=:any Mycelia.improve_read_set_likelihood(
                 mixed, graph, k; graph_mode = mode, diagnostics = diag_batch,
                 enable_parallel = true)
             Test.@test length(updated) == length(mixed)

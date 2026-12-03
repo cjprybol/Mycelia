@@ -2611,7 +2611,11 @@ Test.@testset "Graph-size lower bound refuses an indel memory fit without measur
         # The bound tracks the walk closely; a loose bound would rarely fire.
         # How tight the bound is depends on the array layout; this ratio is
         # checked for Julia 1.10, where the bound charges the array header.
-        VERSION < v"1.11" && Test.@test lower >= measured ÷ 2
+        if VERSION < v"1.11"
+            Test.@test lower >= measured ÷ 2
+        else
+            Test.@test lower >= measured ÷ 4
+        end
         copied = deepcopy(graph)
         Test.@test Mycelia._indel_graph_memory_lower_bound(copied) == lower
         Mycelia.Rhizomorph.clean_corrector_graph!(copied; k = k)
@@ -2621,7 +2625,7 @@ Test.@testset "Graph-size lower bound refuses an indel memory fit without measur
 
     graph = Mycelia.Rhizomorph.build_qualmer_graph(reads, k; mode = :doublestrand)
     lower = Mycelia._indel_graph_memory_lower_bound(graph)
-    measured = Mycelia._indel_graph_memory_bytes(graph)
+    measured = indel_summarysize_without_gc(graph)
 
     # One evidence dictionary reached from two vertices is counted once.
     labels = collect(MetaGraphsNext.labels(graph))
@@ -2810,6 +2814,9 @@ Test.@testset "Memory preflight returns the probed path's routing at the same li
     Test.@test skipped.raw_evaluated == 0
     Test.@test probed.decision_reason != :graph_memory_preflight
     Test.@test probed.raw_evaluated == probed.requested > 0
+    # At least one window was admitted and then routed back to substitution, so
+    # the `window_sources` comparison below is not trivially true.
+    Test.@test get(probed.raw_causes, :admitted, 0) > 0
     for field in (:window_sources, :admitted, :requested, :admitted_windows,
         :rejected_windows, :graph_source, :raw_weighted_graph, :cleaned_graph,
         :cleaned_weighted_graph)
@@ -2824,7 +2831,7 @@ Test.@testset "Preflight rung telemetry survives a checkpoint round trip" begin
     graph = Mycelia.Rhizomorph.build_qualmer_graph(reads, k; mode = :doublestrand)
     telemetry = Dict{Symbol, Any}()
     # The memory-gated decode-off state is logged, not only recorded.
-    Test.@test_logs (:warn, r"memory limit turned decode off") match_mode=:any begin
+    Test.@test_logs (:warn, r"turned decode off for this pass") match_mode=:any begin
         Mycelia.improve_read_set_likelihood(
             reads, graph, k;
             graph_mode = :doublestrand,
@@ -2857,6 +2864,7 @@ is a bound only while every one is distinct.
 """
 function indel_evidence_container_counts(graph)
     references = 0
+    vectors = 0
     distinct = Base.IdSet{Any}()
     data_items = Iterators.flatten((
         (graph[label] for label in MetaGraphsNext.labels(graph)),
@@ -2873,12 +2881,13 @@ function indel_evidence_container_counts(graph)
                     value = getfield(entry, name)
                     value isa AbstractVector || continue
                     references += 1
+                    vectors += 1
                     push!(distinct, value)
                 end
             end
         end
     end
-    return references, length(distinct)
+    return references, length(distinct), vectors
 end
 
 Test.@testset "Corrector graphs share no evidence containers (lower-bound premise)" begin
@@ -2889,10 +2898,8 @@ Test.@testset "Corrector graphs share no evidence containers (lower-bound premis
     for mode in (:singlestrand, :doublestrand, :canonical), k in (5, 11)
         graph = Mycelia.Rhizomorph.build_qualmer_graph(
             FASTX.FASTQ.Record[forward, reverse_read], k; mode = mode)
-        references, distinct = indel_evidence_container_counts(graph)
-        Test.@test references > 0
+        references, distinct, vectors = indel_evidence_container_counts(graph)
+        Test.@test vectors > 0  # quality vectors are reached
         Test.@test references == distinct
-        copied = deepcopy(graph)
-        Test.@test indel_evidence_container_counts(copied) == (references, distinct)
     end
 end

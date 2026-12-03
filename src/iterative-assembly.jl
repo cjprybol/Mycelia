@@ -5658,8 +5658,9 @@ function _improve_read_set_likelihood_impl(
     if substitution_memory_gated
         pass_decode_off = true
         pass_indel_telemetry[:substitution_decode_memory_gated] = true
-        @warn "iterative corrector: the memory limit turned decode off for this " *
-              "pass; reads get Stage 0 correction only." k memory_limit decision_reason = get(
+        @warn "iterative corrector: the memory limit (or a recovered out-of-memory " *
+              "error) turned decode off for this pass; reads get Stage 0 correction " *
+              "only." k memory_limit decision_reason = get(
             pass_indel_telemetry, :decision_reason, nothing)
     end
     if verbose && adaptive_gated
