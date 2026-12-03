@@ -3721,7 +3721,8 @@ function _probe_indel_windows(
 )::Vector{Tuple{Dict{Symbol, Any}, Bool}}
     results = Vector{Tuple{Dict{Symbol, Any}, Bool}}(undef, length(selected))
     probe_one(position, pool) = begin
-        read_index, window = candidates[selected[position]]
+        # `local`: each task must bind its own window, never a function-level one.
+        local read_index, window = candidates[selected[position]]
         results[position] = _probe_indel_window_metric(
             graph, read_sequences[read_index], window, k, config, graph_mode,
             work_limit, summary; frontier_pool = pool)
@@ -3795,9 +3796,11 @@ function _probe_indel_windows(
     # unlogged. Others are logged with the probe's own backtrace first.
     if !(exception isa OutOfMemoryError || exception isa InterruptException ||
          exception isa BioSequences.EncodeError)
-        read_index, window = candidates[selected[position]]
+        # Distinct names: a function-level `read_index`/`window` would be
+        # captured by `probe_one` and shared across tasks.
+        failed_read_index, failed_window = candidates[selected[position]]
         logged = backtrace === nothing ? exception : (exception, backtrace)
-        @error "Indel frontier probe failed" read_index window exception=logged
+        @error "Indel frontier probe failed" read_index=failed_read_index window=failed_window exception=logged
     end
     throw(exception)
 end
