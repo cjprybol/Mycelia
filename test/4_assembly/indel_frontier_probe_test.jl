@@ -2936,9 +2936,11 @@ end
 Test.@testset "Schedule probes: threaded equals serial, cleaned results map to their windows" begin
     k = 7
     sequence = Base.first(indel_classifier_de_bruijn_sequence(k), 400)
+    # Short read first: its cheap windows precede the long read's costly ones,
+    # so a budget can admit an early window and reject a later one.
     reads = FASTX.FASTQ.Record[
-        indel_classifier_fastq("mixed_long", Base.first(sequence, 200)),
         indel_classifier_fastq("mixed_short", Base.first(sequence, 40)),
+        indel_classifier_fastq("mixed_long", Base.first(sequence, 200)),
     ]
     graph = Mycelia.Rhizomorph.build_qualmer_graph(reads, k; mode = :singlestrand)
     hard = Base.Set(MetaGraphsNext.labels(graph))
