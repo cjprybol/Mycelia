@@ -22,9 +22,11 @@
 
 import Test
 import Mycelia
+import StableRNGs
 import BioSequences
 import FASTX
 import Kmers
+import MetaGraphsNext
 
 if !isdefined(Main, :test_throws_message)
     include(joinpath(dirname(@__DIR__), "test_helpers.jl"))
@@ -116,3 +118,50 @@ Test.@testset "DNA Qualmer Doublestrand Graph" begin
 end
 
 println("✓ DNA doublestrand qualmer graph tests completed")
+
+# Evidence of every vertex and edge, in iteration order at every level, so two
+# graphs compare equal only if their tables iterate identically.
+function qualmer_evidence_layout(graph)
+    nested(data) = [
+        (dataset_id, [(obs_id, collect(entries)) for (obs_id, entries) in observations])
+        for (dataset_id, observations) in data.evidence]
+    return (
+        labels = collect(MetaGraphsNext.labels(graph)),
+        edges = collect(MetaGraphsNext.edge_labels(graph)),
+        vertex_evidence = [nested(graph[label]) for label in MetaGraphsNext.labels(graph)],
+        edge_evidence = [nested(graph[edge...]) for edge in MetaGraphsNext.edge_labels(graph)],
+    )
+end
+
+Test.@testset "Consuming doublestrand conversion matches the copying conversion" begin
+    rng = StableRNGs.StableRNG(677)
+    for k in (4, 5, 7)
+        records = FASTX.FASTQ.Record[]
+        genome = BioSequences.randdnaseq(rng, 120)
+        for read_index in 1:30
+            start = rand(rng, 1:80)
+            fragment = genome[start:(start + 39)]
+            # Some reads on the reverse strand, and an exact palindrome, so that
+            # reverse-complement vertices and edges are also observed directly.
+            isodd(read_index) && (fragment = BioSequences.reverse_complement(fragment))
+            sequence = string(fragment)
+            read_index == 7 && (sequence = "ACGTACGTTAACGTACGT")
+            quality = String(Char.(rand(rng, 35:70, length(sequence))))
+            push!(records, FASTX.FASTQ.Record("read_$(read_index)", sequence, quality))
+        end
+        singlestrand = Mycelia.Rhizomorph.build_qualmer_graph_singlestrand(
+            records, k; count_canonical = true)
+        input_layout = qualmer_evidence_layout(singlestrand)
+        copied = Mycelia.Rhizomorph.convert_to_doublestrand(singlestrand)
+        # The copying conversion leaves its input unchanged.
+        Test.@test qualmer_evidence_layout(singlestrand) == input_layout
+        consumed = Mycelia.Rhizomorph._convert_to_doublestrand(
+            deepcopy(singlestrand); consume_input = true)
+        Test.@test qualmer_evidence_layout(consumed) == qualmer_evidence_layout(copied)
+        Test.@test qualmer_evidence_layout(
+            Mycelia.Rhizomorph.build_qualmer_graph_doublestrand(records, k)) ==
+                   qualmer_evidence_layout(copied)
+        Test.@test any(label -> label == BioSequences.reverse_complement(label),
+            MetaGraphsNext.labels(copied)) == iseven(k)
+    end
+end
