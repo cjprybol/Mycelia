@@ -2866,6 +2866,15 @@ Test.@testset "A shared frontier set pool does not change probe metrics" begin
     Test.@test occursin("frontier_pool holds", sprint(showerror, mismatch))
 end
 
+# Read sequences whose lookup throws a chosen exception at chosen indices, so a
+# probe fails with an exception that cannot be produced naturally in a test.
+struct IndelProbeFailingReads
+    sequence::BioSequences.LongDNA{4}
+    failures::Dict{Int, Any}
+end
+Base.getindex(reads::IndelProbeFailingReads, index::Int) =
+    haskey(reads.failures, index) ? throw(reads.failures[index]) : reads.sequence
+
 Test.@testset "Threaded window probes match serial probes in order" begin
     alphabet = collect("ACGT")
     records = FASTX.FASTQ.Record[]
@@ -2953,6 +2962,42 @@ Test.@testset "Threaded window probes match serial probes in order" begin
     Test.@test shared_failure isa ArgumentError
     Test.@test occursin("distinct frontier set pool per task",
         sprint(showerror, shared_failure))
+    Test.@test occursin("4 tasks were given 1 distinct pools",
+        sprint(showerror, shared_failure))
+
+    # An OutOfMemoryError in a threaded probe reaches the caller bare (not as a
+    # TaskFailedException) and unlogged, so the cleaned pass's OOM recovery,
+    # which dispatches on the type, still catches it.
+    failing = IndelProbeFailingReads(sequence,
+        Dict{Int, Any}(2 => OutOfMemoryError(), 3 => InterruptException()))
+    oom_broken = copy(candidates)
+    oom_broken[5] = (2, 1:10)
+    oom = Test.@test_logs begin
+        try
+            Mycelia._probe_indel_windows(graph, failing, oom_broken,
+                collect(eachindex(oom_broken)), 3, config, :singlestrand,
+                work_limit, summary, pools(4))
+            nothing
+        catch exception
+            exception
+        end
+    end
+    Test.@test oom isa OutOfMemoryError
+
+    # An interrupt wins over an earlier window's failure: position 3 (task 3)
+    # runs out of memory and position 6 (task 2) is interrupted.
+    mixed = copy(candidates)
+    mixed[3] = (2, 1:10)
+    mixed[6] = (3, 1:10)
+    interrupted = try
+        Mycelia._probe_indel_windows(graph, failing, mixed,
+            collect(eachindex(mixed)), 3, config, :singlestrand, work_limit,
+            summary, pools(4))
+        nothing
+    catch exception
+        exception
+    end
+    Test.@test interrupted isa InterruptException
 end
 
 Test.@testset "Schedule probes: threaded equals serial, cleaned results map to their windows" begin
@@ -2995,6 +3040,8 @@ Test.@testset "Schedule probes: threaded equals serial, cleaned results map to t
     first_admitted = findfirst(admitted)
     Test.@test any(!, admitted[(first_admitted + 1):end])
     Test.@test serial.cleaned_evaluated == count(!, admitted)
+    # At least two cleaned windows, so the cleaned pass runs on several tasks.
+    Test.@test serial.cleaned_evaluated >= 2
     Test.@test length(serial.cleaned_metrics) == serial.cleaned_evaluated
 
     # Each cleaned metric is the probe of the window it is stamped with.
@@ -3025,6 +3072,8 @@ Test.@testset "Exact indel memory-fit rule on given readings" begin
     Test.@test Mycelia._indel_graph_bytes_fit(10, 1, 100, 100)
     Test.@test !Mycelia._indel_graph_bytes_fit(0, 1, 101, 100)
     Test.@test !Mycelia._indel_graph_bytes_fit(typemax(Int), 3, 0, typemax(Int) - 1)
+    # Only the live-heap guard refuses here: without it the subtraction wraps.
+    Test.@test !Mycelia._indel_graph_bytes_fit(0, 2, typemax(Int), -2)
 
     # Through the wrapper: with a limit below the live heap the shortcut cannot
     # admit, and even a zero graph size does not rescue the fit.
@@ -3033,8 +3082,20 @@ Test.@testset "Exact indel memory-fit rule on given readings" begin
         first(indel_classifier_de_bruijn_sequence(k), 80))
     graph = Mycelia.Rhizomorph.build_qualmer_graph(
         FASTX.FASTQ.Record[read], k; mode = :singlestrand)
-    Test.@test !Mycelia._indel_graph_variants_fit_memory(
-        graph, 2, 1; measure_graph_bytes = _ -> 0)
+    # The live heap (2) exceeds the limit (1) and the lower bound proves no
+    # overflow, so the exact rule is reached; it refuses although the graph
+    # measures 0 bytes.
+    measured = Ref(0)
+    measure_zero(_) = (measured[] += 1; 0)
+    Test.@test !Mycelia._indel_graph_variants_fit_memory(graph, 2, 1;
+        measure_graph_bytes = measure_zero,
+        measure_graph_lower_bound = _ -> 0, read_live_bytes = () -> 2)
+    Test.@test measured[] == 1
+    # Positive control: the same path with an empty heap and a larger limit fits.
+    Test.@test Mycelia._indel_graph_variants_fit_memory(graph, 2, 10;
+        measure_graph_bytes = measure_zero,
+        measure_graph_lower_bound = _ -> 0, read_live_bytes = () -> 6)
+    Test.@test measured[] == 2
 end
 
 Test.@testset "Graph-size lower bound refuses an indel memory fit without measuring" begin

@@ -3698,8 +3698,14 @@ raise an `ArgumentError`. After a probe fails, tasks skip windows after the
 earliest failing one, so the others stop allocating (for example after an
 `OutOfMemoryError`). Before rethrowing, a failure other than `OutOfMemoryError`,
 `InterruptException` or `BioSequences.EncodeError` is logged with the probe's own
-backtrace, which the rethrow on this task replaces. If waiting is interrupted, the
-remaining tasks are stopped and awaited before the interrupt propagates.
+backtrace, which the rethrow on this task replaces; this log comes from the
+threaded path only, since the serial path rethrows in place with its backtrace
+intact. An `InterruptException` in any probe stops every task and is rethrown
+ahead of any other failure. A task records its failure before allocating the
+backtrace, so a second `OutOfMemoryError` while recording cannot escape the task
+and reach the caller wrapped in a `TaskFailedException`. If waiting is
+interrupted, the remaining tasks are stopped and awaited before the interrupt
+propagates, unwrapped.
 """
 function _probe_indel_windows(
         graph::MetaGraphsNext.MetaGraph,
@@ -3729,10 +3735,11 @@ function _probe_indel_windows(
         return results
     end
     task_pools = view(pools, 1:n_tasks)
-    allunique(objectid, task_pools) || throw(ArgumentError(
+    # `unique(f, itr)` is in Base on Julia 1.10; `allunique(f, itr)` is not.
+    n_distinct_pools = length(unique(objectid, task_pools))
+    n_distinct_pools == n_tasks || throw(ArgumentError(
         "_probe_indel_windows needs a distinct frontier set pool per task; " *
-        "$(n_tasks) tasks were given " *
-        "$(length(unique(objectid, task_pools))) distinct pools"))
+        "$(n_tasks) tasks were given $(n_distinct_pools) distinct pools"))
     failures = Vector{Any}(nothing, length(selected))
     # Lowest position that has failed so far. Tasks skip positions above it, so
     # after a failure the other tasks stop allocating; positions below it still
@@ -3747,8 +3754,17 @@ function _probe_indel_windows(
                 try
                     probe_one(position, pool)
                 catch exception
-                    failures[position] = (exception, catch_backtrace())
-                    Threads.atomic_min!(first_failure, position)
+                    # Record before allocating: the slot already exists, so
+                    # storing the exception needs no memory. An interrupt stops
+                    # every task. Then try to attach the backtrace, which
+                    # allocates and may fail when memory is exhausted.
+                    Threads.atomic_min!(first_failure,
+                        exception isa InterruptException ? 0 : position)
+                    failures[position] = exception
+                    try
+                        failures[position] = (exception, catch_backtrace())
+                    catch
+                    end
                     break
                 end
             end
@@ -3756,25 +3772,38 @@ function _probe_indel_windows(
     end
     try
         foreach(wait, tasks)
-    catch
-        # Interrupted while waiting: stop the remaining probes and wait for every
-        # task, so none keeps writing into `results` or a pool after this returns.
+    catch interruption
+        # Interrupted while waiting (or, unexpectedly, a task failed outside its
+        # own handler): stop the remaining probes and wait for every task, so none
+        # keeps writing into `results` or a pool after this returns. A second
+        # error while waiting must not replace the first.
         Threads.atomic_min!(first_failure, 0)
         for task in tasks
-            istaskdone(task) || wait(task)
+            try
+                wait(task)
+            catch
+            end
         end
+        interruption isa TaskFailedException &&
+            throw(interruption.task.exception)
         rethrow()
     end
+    unpack(failure) = failure isa Tuple ? failure : (failure, nothing)
+    interrupted = findfirst(
+        failure -> failure !== nothing &&
+                   first(unpack(failure)) isa InterruptException,
+        failures)
+    interrupted === nothing || throw(first(unpack(failures[interrupted])))
     for (position, failure) in enumerate(failures)
         failure === nothing && continue
-        exception, backtrace = failure
+        exception, backtrace = unpack(failure)
         # Recovery code dispatches on these types, so they pass through bare and
         # unlogged. Others are logged with the probe's own backtrace first.
-        if !(exception isa OutOfMemoryError || exception isa InterruptException ||
+        if !(exception isa OutOfMemoryError ||
              exception isa BioSequences.EncodeError)
             read_index, window = candidates[selected[position]]
-            @error "Indel frontier probe failed" read_index window exception=(
-                exception, backtrace)
+            logged = backtrace === nothing ? exception : (exception, backtrace)
+            @error "Indel frontier probe failed" read_index window exception=logged
         end
         throw(exception)
     end
