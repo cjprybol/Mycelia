@@ -2805,3 +2805,54 @@ Test.@testset "A shared frontier set pool does not change probe metrics" begin
     Test.@test mismatch isa ArgumentError
     Test.@test occursin("frontier_pool holds", sprint(showerror, mismatch))
 end
+
+Test.@testset "Threaded window probes match serial probes in order" begin
+    alphabet = collect("ACGT")
+    records = FASTX.FASTQ.Record[]
+    for a in alphabet, b in alphabet, c in alphabet, d in alphabet
+        push!(records, indel_classifier_fastq(
+            "threaded_$(length(records) + 1)", string(a, b, c, d)))
+    end
+    graph = Mycelia.Rhizomorph.build_qualmer_graph(records, 3; mode = :singlestrand)
+    cycle = indel_classifier_de_bruijn_sequence(3)
+    sequence = BioSequences.LongDNA{4}(first(repeat(cycle, 20), 600))
+    read_sequences = [sequence]
+    # Windows that complete, stop at the work limit, or are too short to anchor.
+    candidates = Tuple{Int, UnitRange{Int}}[]
+    for start in 1:23:500, width in (4, 12, 40, 90)
+        push!(candidates, (1, start:(start + width - 1)))
+    end
+    config = Mycelia._indel_probe_config(indel_classifier_params(), :singlestrand)
+    summary = Mycelia._indel_frontier_graph_summary(graph)
+    work_limit = 2_000
+    pools(n) = [Mycelia._indel_frontier_set_pool(graph) for _ in 1:n]
+    selected = collect(1:2:length(candidates))
+    serial = Mycelia._probe_indel_windows(graph, read_sequences, candidates,
+        selected, 3, config, :singlestrand, work_limit, summary, pools(1))
+    threaded = Mycelia._probe_indel_windows(graph, read_sequences, candidates,
+        selected, 3, config, :singlestrand, work_limit, summary, pools(4))
+    Test.@test length(serial) == length(selected)
+    Test.@test threaded == serial
+    Test.@test any(result -> result[2], serial)
+    Test.@test any(result -> !result[2], serial)
+    for (position, index) in enumerate(selected)
+        read_index, window = candidates[index]
+        Test.@test serial[position] == Mycelia._probe_indel_window_metric(graph,
+            read_sequences[read_index], window, 3, config, :singlestrand,
+            work_limit, summary)
+    end
+
+    # A failing probe surfaces its own exception, not a TaskFailedException.
+    broken = copy(candidates)
+    broken[5] = (2, 1:10)  # no read 2
+    failure = try
+        Mycelia._probe_indel_windows(graph, read_sequences, broken,
+            collect(eachindex(broken)), 3, config, :singlestrand, work_limit,
+            summary, pools(4))
+        nothing
+    catch exception
+        exception
+    end
+    Test.@test failure isa BoundsError
+    Test.@test occursin("BoundsError", sprint(showerror, failure))
+end

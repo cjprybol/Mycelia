@@ -3672,6 +3672,71 @@ function _probe_indel_window_metric(
     end
 end
 
+"""
+    _probe_indel_windows(graph, read_sequences, candidates, selected, k, config,
+        graph_mode, work_limit, summary, pools) -> Vector
+
+Probe windows `candidates[i]` for `i` in `selected` and return their
+`_probe_indel_window_metric` results in the order of `selected`.
+
+Probes only read the graph, its prebuilt `summary` (including the successor
+index) and the window sequences; they consult no edge weights, so the soft-EM
+task-local snapshot does not matter to them. With more than one pool they run
+on `length(pools)` tasks, each with its own frontier set pool, over interleaved
+windows. Each result is stored at its own index and returned in `selected`
+order, so the caller folds them exactly as a serial loop would. An exception
+from any probe is rethrown unwrapped on the calling task, choosing the one
+from the earliest window in `selected` order that threw, as the serial loop
+would have stopped there.
+"""
+function _probe_indel_windows(
+        graph::MetaGraphsNext.MetaGraph,
+        read_sequences,
+        candidates,
+        selected::AbstractVector{Int},
+        k::Int,
+        config,
+        graph_mode::Symbol,
+        work_limit::Int,
+        summary::NamedTuple,
+        pools::AbstractVector,
+)::Vector{Tuple{Dict{Symbol, Any}, Bool}}
+    results = Vector{Tuple{Dict{Symbol, Any}, Bool}}(undef, length(selected))
+    probe_one(position, pool) = begin
+        read_index, window = candidates[selected[position]]
+        results[position] = _probe_indel_window_metric(
+            graph, read_sequences[read_index], window, k, config, graph_mode,
+            work_limit, summary; frontier_pool = pool)
+        nothing
+    end
+    n_tasks = min(length(pools), length(selected))
+    if n_tasks <= 1
+        for position in eachindex(selected)
+            probe_one(position, first(pools))
+        end
+        return results
+    end
+    failures = Vector{Any}(nothing, length(selected))
+    tasks = map(1:n_tasks) do task_index
+        Threads.@spawn begin
+            pool = pools[task_index]
+            for position in task_index:n_tasks:length(selected)
+                try
+                    probe_one(position, pool)
+                catch exception
+                    failures[position] = exception
+                    break
+                end
+            end
+        end
+    end
+    foreach(wait, tasks)
+    for failure in failures
+        failure === nothing || throw(failure)
+    end
+    return results
+end
+
 function _evaluate_indel_frontier_schedule(
         reads::Vector{<:FASTX.FASTQ.Record},
         raw_graph::MetaGraphsNext.MetaGraph,
@@ -3876,24 +3941,20 @@ function _evaluate_indel_frontier_schedule_impl(
 
     config = _indel_probe_config(params, graph_mode)
     raw_summary = Mycelia._indel_frontier_graph_summary(raw_graph)
-    # One set pool for every raw and cleaned probe below (same label type).
-    frontier_pool = Mycelia._indel_frontier_set_pool(raw_graph)
+    # One frontier set pool per probe task, shared by the raw and cleaned
+    # probes below (same label type). Probes run on threads; their results are
+    # folded serially in candidate order (`_probe_indel_windows`).
+    frontier_pools = [Mycelia._indel_frontier_set_pool(raw_graph)
+                      for _ in 1:max(1, Threads.nthreads())]
     raw_metrics = Dict{Symbol, Any}[]
     raw_evaluated = 0
     raw_admitted = fill(false, requested)
     raw_anchored = fill(false, requested)
+    raw_results = _probe_indel_windows(
+        raw_graph, read_sequences, candidates, collect(1:requested), k, config,
+        graph_mode, work_limit, raw_summary, frontier_pools)
     for (candidate_index, (read_index, window)) in enumerate(candidates)
-        metric, admitted = _probe_indel_window_metric(
-            raw_graph,
-            read_sequences[read_index],
-            window,
-            k,
-            config,
-            graph_mode,
-            work_limit,
-            raw_summary;
-            frontier_pool = frontier_pool,
-        )
+        metric, admitted = raw_results[candidate_index]
         metric[:read_index] = read_index
         metric[:window_start] = first(window)
         metric[:window_stop] = last(window)
@@ -4026,19 +4087,16 @@ function _evaluate_indel_frontier_schedule_impl(
                 cleaned_graph, prior_soft_weights) do
                 cleaned_summary =
                     Mycelia._indel_frontier_graph_summary(cleaned_graph)
+                cleaned_selected = findall(!, raw_admitted)
+                cleaned_results = _probe_indel_windows(
+                    cleaned_graph, read_sequences, candidates, cleaned_selected,
+                    k, config, graph_mode, work_limit, cleaned_summary,
+                    frontier_pools)
+                cleaned_position = 0
                 for (candidate_index, (read_index, window)) in enumerate(candidates)
                     raw_admitted[candidate_index] && continue
-                    metric, admitted = _probe_indel_window_metric(
-                        cleaned_graph,
-                        read_sequences[read_index],
-                        window,
-                        k,
-                        config,
-                        graph_mode,
-                        work_limit,
-                        cleaned_summary;
-                        frontier_pool = frontier_pool,
-                    )
+                    cleaned_position += 1
+                    metric, admitted = cleaned_results[cleaned_position]
                     metric[:read_index] = read_index
                     metric[:window_start] = first(window)
                     metric[:window_stop] = last(window)
