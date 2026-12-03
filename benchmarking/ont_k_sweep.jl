@@ -704,8 +704,9 @@ columns:
   * a key column whose type differs across the round trip in a way a naive
     `string()` would render differently. An `Int` 30 on disk against a
     `Float64` 30.0 in memory used to give `"30"` against `"30.0"` and the
-    guard reported a phantom loss. Integer-valued finite floats are now
-    rendered as integers, so that case compares equal. Non-integer floats
+    guard reported a phantom loss. Integer-valued finite floats that fit in
+    `Int` are now rendered as integers, so that case compares equal; one
+    outside that range, such as `2.0^63`, keeps its decimal form. Non-integer floats
     (the identity ladder's 80.5) stay in decimal form and stay distinct.
     Other type mismatches that still render differently continue to fail
     CLOSED. Keep key columns typed consistently at their source.
@@ -714,6 +715,10 @@ function _canonical_key_text(value)
     # Integer-valued floats must match the Int form CSV.jl may have written
     # on a previous run (30 and 30.0 are the same key). Non-integer floats,
     # strings, missings, and other values keep `string(value)`.
+    #
+    # The range check is exact: Julia compares a Float64 with an Int without
+    # rounding the Int to Float64 first (base/float.jl, `<=(::Float64, ::Int64)`),
+    # so 2.0^63 is correctly outside the range and Int(value) cannot throw.
     if value isa Integer
         return string(value)
     elseif value isa AbstractFloat && isfinite(value) && isinteger(value) &&

@@ -119,9 +119,10 @@ Test.@testset "hybrid-OLC route (a) config + routing (td-yymj)" begin
         wired = (tax.short_read_tools..., tax.long_read_tools...)
         # This testset verifies what it can WITHOUT external tools: (1) :auto
         # resolves to a member of the wired-tool set for every valid tech, and
-        # (2) _run_olc_tool rejects a tool not in the taxonomy. (A stronger check
-        # that every wired tool has a live _run_olc_tool branch needs a wrapper
-        # stub — a follow-up.)
+        # (2) _run_olc_tool rejects a tool not in the taxonomy. That every wired
+        # tool has a live _run_olc_tool branch, and what each branch passes to its
+        # wrapper, is pinned by the "adapter exhaustiveness" testset below via the
+        # `wrappers` stub seam (td-yguy).
         for tech in (tax.short_read_techs..., tax.long_read_techs...)
             cfg = R.AssemblyConfig(; k = 13, corrector = :iterative,
                 strategy = :scalable, layout = :olc, olc_tool = :auto,
@@ -191,5 +192,131 @@ Test.@testset "hybrid-OLC route (a) config + routing (td-yymj)" begin
         Test.@test R.AssemblyConfig(; k = 13, corrector = :iterative,
             strategy = :scalable, layout = :olc, sequencing_tech = :illumina,
             olc_options = (; k_list = "21")) isa R.AssemblyConfig
+    end
+
+    Test.@testset "adapter exhaustiveness + argument mapping (td-yguy)" begin
+        # Every tool in `_olc_taxonomy()` must have a live `_run_olc_tool` branch,
+        # AND each branch must hand its wrapper the real corrected FASTQ, the real
+        # output directory, the caller's `olc_options` unchanged, and the read-type
+        # flag of THAT tool's mapper for THAT sequencing tech. The wrappers keyword
+        # is the stub seam so conda/subprocess never run; each stub RECORDS its
+        # arguments and the test compares them against independently written
+        # literals (never against the mapper under test).
+        tax = R._olc_taxonomy()
+        wired = (tax.short_read_tools..., tax.long_read_tools...)
+        calls = Any[]
+        touch_fa(out, name) = begin
+            path = joinpath(out, "$(name).fa")
+            write(path, ">c\nACGT\n")
+            path
+        end
+        record!(tool, fastq, out, options, read_type) = push!(calls,
+            (; tool, fastq, out, options, read_type))
+        stubs = (
+            megahit = (fastq, out, options) -> begin
+                record!(:megahit, fastq, out, options, nothing)
+                (; contigs = touch_fa(out, "megahit"))
+            end,
+            metaspades = (fastq, out, options) -> begin
+                record!(:metaspades, fastq, out, options, nothing)
+                (; contigs = touch_fa(out, "metaspades"))
+            end,
+            flye = (fastq, out, options, read_type) -> begin
+                record!(:flye, fastq, out, options, read_type)
+                (; assembly = touch_fa(out, "flye"))
+            end,
+            metaflye = (fastq, out, options, read_type) -> begin
+                record!(:metaflye, fastq, out, options, read_type)
+                (; assembly = touch_fa(out, "metaflye"))
+            end,
+            canu = (fastq, out, options, read_type) -> begin
+                record!(:canu, fastq, out, options, read_type)
+                (; assembly = touch_fa(out, "canu"))
+            end,
+            hifiasm = (fastq, out, options) -> begin
+                record!(:hifiasm, fastq, out, options, nothing)
+                prefix = joinpath(out, "hifiasm")
+                write(prefix * ".p_ctg.fa", ">c\nACGT\n")
+                (; hifiasm_outprefix = prefix)
+            end,
+        )
+        Test.@test issetequal(keys(stubs), wired)
+
+        # (tool, sequencing_tech, olc_options, expected read_type or nothing).
+        # Expected read types are literals: Flye/metaFlye use the -corr profiles
+        # for Nanopore/CLR and pacbio-hifi for HiFi; Canu uses its coarse
+        # nanopore|pacbio flag. Each tool runs under >1 tech where the taxonomy
+        # allows it, so a mapper swap (flye <-> canu) or a hard-coded read type
+        # is visible. Every case carries a distinctive non-empty olc_options so a
+        # dropped or substituted options argument is visible too.
+        cases = (
+            (:megahit, :illumina, (; k_list = "21"), nothing),
+            (:metaspades, :illumina, (; threads = 3), nothing),
+            (:flye, :nanopore, (; threads = 2), "nano-corr"),
+            (:flye, :pacbio_clr, (; threads = 5), "pacbio-corr"),
+            (:flye, :pacbio_hifi, (; threads = 6), "pacbio-hifi"),
+            (:metaflye, :nanopore, (; threads = 7), "nano-corr"),
+            (:metaflye, :pacbio_clr, (; threads = 8), "pacbio-corr"),
+            (:canu, :nanopore, (; genome_size = "5m"), "nanopore"),
+            (:canu, :pacbio_clr, (; genome_size = "4.6m"), "pacbio"),
+            (:hifiasm, :pacbio_hifi, (; threads = 4), nothing),
+        )
+        # The case table must cover every wired tool (a newly wired tool without
+        # a case fails here, not silently).
+        Test.@test issetequal(Set(first.(cases)), wired)
+
+        mktempdir() do tmp
+            fq = joinpath(tmp, "reads.fastq")
+            write(fq, "@r\nACGT\n+\nIIII\n")
+            for (tool, tech, opts, expected_read_type) in cases
+                cfg = R.AssemblyConfig(; k = 13, corrector = :iterative,
+                    strategy = :scalable, layout = :olc, olc_tool = tool,
+                    sequencing_tech = tech, olc_options = opts)
+                out = mkpath(joinpath(tmp, "$(tool)_$(tech)"))
+                empty!(calls)
+                path = R._run_olc_tool(tool, fq, out, cfg; wrappers = stubs)
+                Test.@test calls == [(; tool = tool, fastq = fq, out = out,
+                    options = opts, read_type = expected_read_type)]
+                Test.@test isfile(path)
+                Test.@test startswith(path, out)
+            end
+        end
+    end
+
+    Test.@testset "production default wrappers stay in lockstep (td-yguy)" begin
+        # The stub test above cannot see the PRODUCTION wrapper table. Pin it
+        # directly: same key set as the wired taxonomy, each value takes the
+        # arity its _run_olc_tool branch calls it with, and each value's body
+        # calls the real Mycelia.run_* wrapper for that tool (not a stub and
+        # not a neighbouring tool's wrapper). Introspection only; nothing runs.
+        tax = R._olc_taxonomy()
+        wired = (tax.short_read_tools..., tax.long_read_tools...)
+        defaults = R._default_olc_tool_wrappers()
+        Test.@test issetequal(keys(defaults), wired)
+
+        real_wrapper = (
+            megahit = :run_megahit,
+            metaspades = :run_metaspades,
+            flye = :run_flye,
+            metaflye = :run_metaflye,
+            canu = :run_canu,
+            hifiasm = :run_hifiasm,
+        )
+        Test.@test issetequal(keys(real_wrapper), wired)
+        takes_read_type = (:flye, :metaflye, :canu)
+        three = Tuple{String, String, NamedTuple}
+        four = Tuple{String, String, NamedTuple, String}
+        for tool in wired
+            f = getproperty(defaults, tool)
+            target = getproperty(real_wrapper, tool)
+            Test.@test isdefined(Mycelia, target)
+            Test.@test getproperty(Mycelia, target) isa Function
+            argtypes = tool in takes_read_type ? four : three
+            other = tool in takes_read_type ? three : four
+            Test.@test hasmethod(f, argtypes)
+            Test.@test !hasmethod(f, other)
+            lowered = sprint(show, only(Base.code_lowered(f, argtypes)))
+            Test.@test occursin(Regex("\\b" * String(target) * "\\b"), lowered)
+        end
     end
 end

@@ -202,6 +202,144 @@ Test.@testset "Rhizomorph Re-assembly K Selection" begin
         Test.@test k_on > 7          # never collapses to the k=7 fallback
         Test.@test k_on >= gfloor    # select_reassembly_k actually applies the floor (wiring)
     end
+
+    Test.@testset "k_ref saturation refuses instead of returning 0.0 (td-jkuq)" begin
+        R = Mycelia.Rhizomorph
+        # Scale model from benchmarking/kmer_space_saturation_probe.jl: hold a
+        # 20 kb genome and shrink k_ref so the same occupancy ratio is cheap.
+        # At k_ref=5 the 4-letter space has 1024 slots, saturates, and the
+        # unguarded estimator returned exactly 0.0 for reads that carry 5% error.
+        rng = Random.MersenneTwister(42)
+        bases = ['A', 'C', 'G', 'T']
+        genome_length = 20_000
+        read_length = 5_000
+        coverage = 30
+        true_error = 0.05
+        genome = String([rand(rng, bases) for _ in 1:genome_length])
+        read_count = cld(coverage * genome_length, read_length)
+        reads = String[]
+        for _ in 1:read_count
+            start_index = rand(rng, 1:(genome_length - read_length + 1))
+            fragment = genome[start_index:(start_index + read_length - 1)]
+            observed = Char[]
+            sizehint!(observed, read_length)
+            for character in fragment
+                if rand(rng) < true_error
+                    push!(observed, rand(rng, filter(b -> b != character, bases)))
+                else
+                    push!(observed, character)
+                end
+            end
+            push!(reads, String(observed))
+        end
+
+        # These DNA reads are counted canonically, so distinct keys top out at
+        # the 4^5/2 = 512 reverse-complement classes; occupancy measured against
+        # 4^5 = 1024 would stay near 0.5 and never reach the limit.
+        saturated = Test.@test_throws ArgumentError R.estimate_residual_error(reads; k_ref = 5)
+        Test.@test occursin("saturat", lowercase(saturated.value.msg))
+        Test.@test occursin("k_ref=5", saturated.value.msg)
+        Test.@test occursin("space of 512 (reverse-complement classes)",
+            saturated.value.msg)
+
+        # One N must not hide the saturation: N is not part of the DNA space and
+        # its windows are not counted toward occupancy.
+        with_n = copy(reads)
+        with_n[1] = "N" * with_n[1][2:end]
+        n_saturated = Test.@test_throws ArgumentError R.estimate_residual_error(
+            with_n; k_ref = 5)
+        Test.@test occursin("|A|=4", n_saturated.value.msg)
+        Test.@test occursin("space of 512 (reverse-complement classes)",
+            n_saturated.value.msg)
+
+        # Unsaturated default k_ref=13 on this small genome still returns a
+        # finite, non-zero estimate (the validation harness lives in this regime).
+        estimate_13 = R.estimate_residual_error(reads; k_ref = 13)
+        Test.@test 0.0 < estimate_13 < 0.499
+        Test.@test isfinite(estimate_13)
+
+        # Alphabet-general: a binary alphabet fills 2^8 = 256 long before
+        # 4^8 = 65536. A hard-coded log4 / 4^k_ref rule would miss this and
+        # return 0.0 (every 8-mer is solid).
+        binary_reads = String[]
+        for i in 0:255
+            chars = Char[]
+            x = i
+            for _ in 1:8
+                pushfirst!(chars, iseven(x) ? 'A' : 'B')
+                x >>= 1
+            end
+            push!(binary_reads, String(chars))
+        end
+        append!(binary_reads, copy(binary_reads))
+        binary = Test.@test_throws ArgumentError R.estimate_residual_error(
+            binary_reads; k_ref = 8)
+        Test.@test occursin("saturat", lowercase(binary.value.msg))
+        Test.@test occursin("|A|=2", binary.value.msg)
+        Test.@test occursin("space of 256 (|A|^k_ref)", binary.value.msg)
+    end
+
+    Test.@testset "saturation limit boundary on DNA (td-jkuq)" begin
+        R = Mycelia.Rhizomorph
+        k = 5
+        classes = Set{String}()
+        for word in Iterators.product(ntuple(_ -> "ACGT", k)...)
+            kmer = String(collect(word))
+            rc = String(reverse(map(R._dna_complement_char, collect(kmer))))
+            push!(classes, min(kmer, rc))
+        end
+        representatives = sort!(collect(classes))
+        Test.@test length(representatives) == 512
+        # One read per class representative, each read twice so every key is
+        # solid. The first 486 representatives already use all four bases, so
+        # the space is 512.
+        doubled(n) = vcat(representatives[1:n], representatives[1:n])
+        Test.@test Set(Iterators.flatten(representatives[1:486])) ==
+                   Set(['A', 'C', 'G', 'T'])
+        # 486 / 512 = 0.9492 < 0.95: the estimate proceeds.
+        Test.@test R._kmer_spectrum_residual_error(doubled(486), k, 2) == 0.0
+        # 487 / 512 = 0.9512 >= 0.95: refuse.
+        Test.@test_throws ArgumentError R._kmer_spectrum_residual_error(
+            doubled(487), k, 2)
+    end
+
+    Test.@testset "k-mer space counts reverse-complement classes for DNA (td-jkuq)" begin
+        R = Mycelia.Rhizomorph
+        acgt = [collect("ACGT")]
+        # Strand-sensitive: |A|^k.
+        Test.@test R._dynamic_k_kmer_space(acgt, 5, false) == (4, 1024.0)
+        Test.@test R._dynamic_k_kmer_space([collect("AB")], 8, false) == (2, 256.0)
+        # Canonical, odd k: no 5-mer over A/C/G/T is its own reverse complement.
+        Test.@test R._dynamic_k_kmer_space(acgt, 5, true) == (4, 512.0)
+        # Canonical, even k: 4^2 = 16 palindromic 4-mers, (256 + 16) / 2 = 136.
+        Test.@test R._dynamic_k_kmer_space(acgt, 4, true) == (4, 136.0)
+        # Reads over only A and C reach 2^5 = 32 classes: no class holds two
+        # A/C words, so the other 480 classes are unreachable.
+        Test.@test R._dynamic_k_kmer_space([collect("AC")], 5, true) == (2, 32.0)
+        # Only C/G is complement-closed in {A,C,G}: 3^2 - (2^2 - 2) / 2 = 8.
+        Test.@test R._dynamic_k_kmer_space([collect("ACG")], 2, true) == (3, 8.0)
+        # N is an unknown base, not part of the space.
+        Test.@test R._dynamic_k_kmer_space([collect("ACGTN")], 3, true) == (4, 32.0)
+        # Brute force: count the classes reachable from words over each
+        # alphabet, and the distinct production canonical hash keys of those
+        # words; both must equal the formula.
+        for letters in ("ACGT", "AC", "ACG", "AT")
+            for k in 1:5
+                classes = Set{String}()
+                hash_keys = Set{UInt64}()
+                for word in Iterators.product(ntuple(_ -> letters, k)...)
+                    characters = collect(word)
+                    kmer = String(characters)
+                    rc = String(reverse(map(R._dna_complement_char, characters)))
+                    push!(classes, min(kmer, rc))
+                    push!(hash_keys, R._dynamic_k_canonical_window_hash(characters, 1, k))
+                end
+                space = R._dynamic_k_kmer_space([collect(letters)], k, true)[2]
+                Test.@test space == length(classes)
+                Test.@test space == length(hash_keys)
+            end
+        end
+    end
 end
 
 # td-etyf: canonical window hash must be case-insensitive so soft-masked
@@ -288,4 +426,99 @@ Test.@testset "dynamic-k hashes and complements are case-insensitive (td-etyf)" 
                Mycelia.Rhizomorph._dna_complement_char('C')
     Test.@test Mycelia.Rhizomorph._dna_complement_char('n') ==
                Mycelia.Rhizomorph._dna_complement_char('N')
+end
+
+# td-05hf: residual-error counting must use the canonical window hash. The
+# case-equality check above makes a lowercase twin solid; it does not cover
+# reverse complement. A strand-sensitive hash counts a read and its reverse
+# complement as different k-mers, so one observation of each strand stays a
+# pair of singletons and the residual jumps to the clamp.
+Test.@testset "residual error matches for a read and its reverse complement (td-05hf)" begin
+    read = "ATGCGATACGCT"
+    rc = string(BioSequences.reverse_complement(BioSequences.LongDNA{4}(read)))
+    Test.@test read != rc
+    k = length(read)
+    forward_chars = collect(read)
+    rc_chars = collect(rc)
+    # The window is not its own reverse complement, so a strand-sensitive
+    # hash would not treat the two observations as the same k-mer.
+    Test.@test Mycelia.Rhizomorph._dynamic_k_window_hash(forward_chars, 1, k) !=
+               Mycelia.Rhizomorph._dynamic_k_window_hash(rc_chars, 1, k)
+
+    forward_pair = Mycelia.Rhizomorph._kmer_spectrum_residual_error([read, read], k, 2)
+    mixed_pair = Mycelia.Rhizomorph._kmer_spectrum_residual_error([read, rc], k, 2)
+    mixed_lower = Mycelia.Rhizomorph._kmer_spectrum_residual_error(
+        [read, lowercase(rc)], k, 2)
+    rc_pair = Mycelia.Rhizomorph._kmer_spectrum_residual_error([rc, rc], k, 2)
+    Test.@test forward_pair == mixed_pair == mixed_lower == rc_pair
+    Test.@test mixed_pair == 0.0
+
+    Test.@test Mycelia.Rhizomorph.estimate_residual_error([read, rc]; k_ref = k) ==
+               Mycelia.Rhizomorph.estimate_residual_error([read, read]; k_ref = k)
+    # Strand counts add: two forward copies plus one reverse complement reach
+    # solid_min = 3 (a strand-sensitive count leaves the reverse complement a
+    # singleton and the forward window below the threshold).
+    Test.@test Mycelia.Rhizomorph._kmer_spectrum_residual_error([read, read, rc], k, 3) ==
+               0.0
+
+    # Several windows, none repeated inside the read and none shared with the
+    # reverse complement under the strand-sensitive hash. Two forward copies
+    # are solid; one forward plus its reverse complement must be solid too.
+    long_read = "ATGCGATACGCTAA"
+    long_rc = string(BioSequences.reverse_complement(BioSequences.LongDNA{4}(long_read)))
+    k_win = 8
+    Test.@test long_read != long_rc
+    fwd_hashes = [
+        Mycelia.Rhizomorph._dynamic_k_window_hash(collect(long_read), start, k_win)
+        for start in 1:(length(long_read) - k_win + 1)
+    ]
+    rc_hashes = [
+        Mycelia.Rhizomorph._dynamic_k_window_hash(collect(long_rc), start, k_win)
+        for start in 1:(length(long_rc) - k_win + 1)
+    ]
+    Test.@test length(unique(fwd_hashes)) == length(fwd_hashes)
+    Test.@test isempty(intersect(Set(fwd_hashes), Set(rc_hashes)))
+    long_forward = Mycelia.Rhizomorph._kmer_spectrum_residual_error(
+        [long_read, long_read], k_win, 2)
+    long_mixed = Mycelia.Rhizomorph._kmer_spectrum_residual_error(
+        [long_read, long_rc], k_win, 2)
+    Test.@test long_forward == long_mixed
+    Test.@test long_mixed == 0.0
+    Test.@test Mycelia.Rhizomorph.estimate_residual_error(
+        [long_read, long_rc]; k_ref = k_win) ==
+               Mycelia.Rhizomorph.estimate_residual_error(
+        [long_read, long_read]; k_ref = k_win)
+
+    # Noisy reads at realistic scale: reverse-complementing every other read must
+    # not change the estimate. Every window of a reverse-complemented read is the
+    # reverse complement of a window of the original, so canonical counts are
+    # identical and the estimates are equal exactly. A strand-sensitive count
+    # splits each locus across strands and inflates the mixed-strand estimate.
+    mixed_n05 = [
+        isodd(i) ? r :
+        string(BioSequences.reverse_complement(BioSequences.LongDNA{4}(r)))
+        for (i, r) in enumerate(_rk_n05)
+    ]
+    Test.@test mixed_n05 != _rk_n05
+    Test.@test Mycelia.Rhizomorph.estimate_residual_error(mixed_n05) ==
+               Mycelia.Rhizomorph.estimate_residual_error(_rk_n05)
+end
+
+# Canonical counting is DNA-only. The DNA complement maps A<->T and C<->G, which
+# are also amino-acid letters, so canonicalizing a protein read set would merge a
+# window with an unrelated one. A non-DNA read set keeps strand-sensitive counts.
+Test.@testset "residual error stays strand-sensitive for protein reads (td-05hf)" begin
+    protein = "MKALWQ"
+    pseudo_rc = String(reverse(map(
+        Mycelia.Rhizomorph._dna_complement_char, collect(protein))))
+    Test.@test pseudo_rc != protein
+    k = length(protein)
+    Test.@test !Mycelia.Rhizomorph._dynamic_k_is_dna_alphabet([collect(protein)])
+    Test.@test Mycelia.Rhizomorph._dynamic_k_is_dna_alphabet([collect("ACGTN")])
+    # The two unrelated windows stay singletons: residual at the clamp.
+    Test.@test Mycelia.Rhizomorph._kmer_spectrum_residual_error(
+        [protein, pseudo_rc], k, 2) == 0.499
+    # A repeated protein window is still solid.
+    Test.@test Mycelia.Rhizomorph._kmer_spectrum_residual_error(
+        [protein, protein], k, 2) == 0.0
 end

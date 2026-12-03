@@ -360,11 +360,15 @@ function Mycelia.kernel_batched_correct_observations(
     end
 
     alphabet = Mycelia._resolve_viterbi_alphabet(graph, observations, config.alphabet)
+    # Same resolution as `batched_correct_observations`: `:singlestrand` and
+    # `:doublestrand` are decoded; `:canonical` is rejected until the scalar
+    # canonical decode is fixed.
     strand_mode = Mycelia._resolve_viterbi_strand_mode(graph, alphabet, config.strand_mode)
-    if strand_mode != :singlestrand
+    if strand_mode == :canonical
         throw(ArgumentError(
-            "kernel PoC supports single-strand decoding only (resolved " *
-            "strand_mode=$strand_mode); multi-strand batching is deferred."))
+            "kernel PoC does not decode strand_mode=:canonical (the scalar " *
+            "canonical decode is known to return wrong reads); use " *
+            ":doublestrand or :singlestrand."))
     end
 
     transition_edge_weight = Mycelia._viterbi_transition_edge_weight(graph, config.edge_weight)

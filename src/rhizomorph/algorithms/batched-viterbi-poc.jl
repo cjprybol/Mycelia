@@ -51,7 +51,15 @@
 # corrected paths + scores to `correct_observations` per read.
 #
 # PoC scope limits (deliberate, per ADR §Prototype scope):
-#   * single-strand only (`strand_mode == :singlestrand`) — no strand branching;
+#   * strand mode is the scalar resolver's answer, including `:auto`. A directed
+#     graph with reverse-strand evidence resolves to `:doublestrand`, which is
+#     decoded: the frontier indexes both orientations and matches
+#     `correct_observations` on forward reads, reverse-complement reads, and a
+#     batch that uses both strands at once (td-gud3). `:canonical` (what `:auto`
+#     gives on an undirected nucleotide graph) is REJECTED: the scalar canonical
+#     decode it would mirror is known to return wrong reads, so parity with it
+#     would only reproduce that. One weighted edge still carries a single strand,
+#     so a path does not switch strands mid-read;
 #   * `beam_width == typemax(Int)` (exact decode) — no beam pruning is applied,
 #     so equivalence is asserted against the exact scalar path;
 #   * MetaGraphsNext emission-scored observations only (the corrector's residual
@@ -436,12 +444,17 @@ Returns a [`ViterbiCorrectionResult`](@ref) with the same shape as
 compared directly against the scalar decoder (see
 [`batched_equivalence_oracle`](@ref)).
 
-PoC constraints (throws `ArgumentError` otherwise): single-strand graphs only
-(`strand_mode == :singlestrand`), exact decode (`beam_width == typemax(Int)`), and
-non-empty emission-scored observations against a `MetaGraphsNext.MetaGraph`. This
-is the CPU foundation the future SIMD (Phase A) and GPU (Phase B) kernels build
-on; it does not itself add any SIMD/GPU dependency and is not wired into the
-production corrector.
+PoC constraints (throws `ArgumentError` otherwise): exact decode
+(`beam_width == typemax(Int)`), and non-empty emission-scored observations
+against a `MetaGraphsNext.MetaGraph`. Strand mode is resolved with the same
+rules as [`correct_observations`](@ref). `:singlestrand` and `:doublestrand`
+(what `:auto` gives on a directed graph with reverse-strand evidence) are
+decoded; the frontier indexes both orientations and matches the scalar decoder
+on reverse-complement reads. `:canonical` (what `:auto` gives on an undirected
+nucleotide graph) throws `ArgumentError`, because the scalar canonical decode
+is known to return wrong reads. This is the CPU foundation the future SIMD (Phase A)
+and GPU (Phase B) kernels build on; it does not itself add any SIMD/GPU
+dependency and is not wired into the production corrector.
 """
 function batched_correct_observations(
         graph::MetaGraphsNext.MetaGraph,
@@ -464,11 +477,17 @@ function batched_correct_observations(
     end
 
     alphabet = _resolve_viterbi_alphabet(graph, observations, config.alphabet)
+    # Same resolver as `correct_observations`. `:doublestrand` (from `:auto` on a
+    # directed graph with reverse-strand evidence, or explicit) is decoded: the
+    # frontier indexes both orientations and matches the scalar decoder on
+    # reverse-strand reads (td-gud3). `:canonical` is rejected until the scalar
+    # canonical decode is fixed; matching it would only reproduce wrong reads.
     strand_mode = _resolve_viterbi_strand_mode(graph, alphabet, config.strand_mode)
-    if strand_mode != :singlestrand
+    if strand_mode == :canonical
         throw(ArgumentError(
-            "batched PoC supports single-strand decoding only (resolved " *
-            "strand_mode=$strand_mode); multi-strand batching is deferred per the ADR."))
+            "batched PoC does not decode strand_mode=:canonical (the scalar " *
+            "canonical decode is known to return wrong reads); use " *
+            ":doublestrand or :singlestrand."))
     end
 
     transition_edge_weight = _viterbi_transition_edge_weight(graph, config.edge_weight)

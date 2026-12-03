@@ -145,8 +145,8 @@ Eulerian paths. Runtimes were sub-second for all runs.
 | HSVd   | 297      | 31  | 2       | 604        | 302 | 0.004       |
 
 \* The benchmark hardcodes `ref_size=246` for CCCVd but the actual downloaded
-NC_003540 sequence is 399 bp; the genome fraction and size comparison columns
-used the wrong denominator. The benchmark script has since been updated to
+NC_003540 sequence is 399 bp; the size-ratio column (`genome_fraction` in these
+CSVs) and the size comparison columns used the wrong denominator. The benchmark script has since been updated to
 measure actual reference size from the downloaded FASTA rather than relying on
 hardcoded values.
 
@@ -200,9 +200,14 @@ values.
 - **GC content** is reported as 0.0 for all genomes due to a type mismatch in
   `assembly_metrics` when working with `String`-typed Rhizomorph contigs. This
   does not affect contiguity or length metrics.
-- **Genome fraction** exceeds 100 % for single-sequence inputs because
-  Rhizomorph self-assembly produces both the forward and reverse-complement
-  paths; QUAST counts both against the reference.
+- **Size ratio** (`total_length / ref_size * 100`, written as `genome_fraction`
+  in CSVs from before the rename) exceeds 100 % for single-sequence inputs
+  because Rhizomorph self-assembly produces both the forward and
+  reverse-complement paths, and both count toward `total_length`. It is not
+  QUAST's aligned genome fraction. See
+  `benchmarking/results/size_ratio_caveat_real_genome_benchmark.md`.
+- **Best k** is the most contiguous k (highest `n50 / n_contigs`), not the most
+  accurate one.
 - Runtimes reflect wall time on a single laptop core and include NCBI download
   overhead for the download phase.
 

@@ -100,8 +100,15 @@ Double minus single, quality absent, substitution:
 contrast: both draw identical fragments and identical error draws, and only the
 strand orientation differs. Note the bias does not vanish with coverage, which is
 what the halved-effective-coverage mechanism predicts — it is multiplicative on
-depth, not an additive small-sample artifact. The fix already exists in the same
-file and is simply not called here.
+depth, not an additive small-sample artifact. The canonical hash already existed
+in the same file and was not called on this path when these rows were measured.
+
+**Update (td-05hf):** for DNA read sets (only A/C/G/T/N),
+`_kmer_spectrum_residual_error` now calls `_dynamic_k_canonical_window_hash`.
+A read set containing any other character (protein, RNA `U`) keeps the
+strand-sensitive hash, because the DNA complement is not defined for it. The
+tables in this file were measured before that change and are kept as the record
+of the bias.
 
 ## Finding 3: the docstring's indel claim is not supported
 

@@ -570,6 +570,7 @@ const _CHECKPOINT_DECISION_REASONS = Dict{String, Symbol}(
         :mixed_frontier_affordable,
         :cleaned_frontier_affordable,
         :frontier_budget_exceeded,
+        :graph_memory_preflight,
     )
 )
 const _CHECKPOINT_FRONTIER_EVALUATED_DECISION_REASONS = Base.Set{Symbol}((
@@ -649,6 +650,7 @@ const _CHECKPOINT_GRAPH_CLEANUP_KEYS = Set{String}((
     "graph_cleanup_status",
     "graph_cleanup_error_type",
     "measured_graph_bytes",
+    "graph_bytes_lower_bound",
     "current_live_bytes",
     "projected_graph_variants",
     "projected_peak_bytes",
@@ -1554,6 +1556,7 @@ function _normalize_indel_rung_telemetry(
             "graph_cleanup_components_pruned",
             "graph_cleanup_component_vertices_removed",
             "measured_graph_bytes",
+            "graph_bytes_lower_bound",
             "current_live_bytes",
             "projected_graph_variants",
             "projected_peak_bytes",
@@ -3796,9 +3799,12 @@ function _evaluate_indel_frontier_schedule(
         clean_graph!::C = _clean_indel_frontier_graph!,
         weighted_graph_builder::W = build_correction_weighted_graph,
         probe_tasks::Int = Threads.nthreads(),
+        memory_preflight::Bool = true,
 )::NamedTuple where {C, W}
     # `probe_tasks` bounds the threads the window probes use; 1 runs them
     # serially. Results do not depend on it.
+    # `memory_preflight = false` runs the probes even when no memory-fit check can
+    # admit; the routing is the same (tests compare the two at one limit).
     return Mycelia.Rhizomorph._with_soft_edge_weight_scope(
         raw_graph, prior_soft_weights) do
         _evaluate_indel_frontier_schedule_impl(
@@ -3815,6 +3821,7 @@ function _evaluate_indel_frontier_schedule(
             clean_graph! = clean_graph!,
             weighted_graph_builder = weighted_graph_builder,
             probe_tasks = probe_tasks,
+            memory_preflight = memory_preflight,
         )
     end
 end
@@ -3833,6 +3840,127 @@ function _indel_graph_memory_bytes(
     # includes actual edge topology and evidence payloads, so a small branching
     # graph cannot masquerade as cheap merely because `nv` is small.
     return Int(Base.summarysize(raw_graph))
+end
+
+"""
+    _indel_graph_memory_lower_bound(raw_graph) -> Int
+
+A lower bound on the bytes `Base.summarysize(raw_graph)` reports when no garbage
+collection runs during its walk, computed in one typed pass over the vertex and
+edge evidence without the identity table `Base.summarysize` keeps for every
+object it visits.
+
+With collection enabled, `Base.summarysize` (and so `_indel_graph_memory_bytes`)
+can report less, and different amounts on repeated calls. It identifies objects
+by address, and every immutable element it reads out of an array (a `Set` in a
+dictionary's values, a vertex-data tuple) is boxed into a fresh temporary; once a
+collection frees those boxes, a later box can reuse an address already marked as
+seen, and that element's whole subtree is skipped. Measured on a Lambda ONT
+95%/10x k=11 doublestrand corrector graph: 1.557, 1.681 and 1.681 GB in three
+calls, 2.570 GB with collection disabled; this bound gave 2.345 GB. So this bound
+can exceed what a given `_indel_graph_memory_bytes` call returns.
+
+It charges what `Base.summarysize` charges for the evidence of a full-evidence
+graph: for each dictionary (each vertex's and edge's `evidence` dictionary, its
+per-dataset dictionaries, and the dictionary inside each per-observation `Set`)
+the dictionary struct and its `slots`, `keys` and `vals` arrays, and for each
+quality evidence entry its quality vector(s). Arrays are charged their
+`Core.sizeof` plus, on Julia 1.10, the 40-byte header `Base.summarysize` adds
+(`_SUMMARYSIZE_VECTOR_HEADER_BYTES`; 0 on other versions, which only loosens the
+bound). Everything else (observation-ID strings, vertex and edge structs, the
+boxed entry copies `Base.summarysize` also charges, graph topology) is left out.
+Reduced vertex/edge types without an `evidence` field contribute 0.
+
+The bound holds when none of these containers or quality vectors is shared
+between two places in the graph. An `evidence` dictionary reached twice is
+counted once. Below that level it is an assumption rather than a check:
+`add_evidence!` creates a fresh per-dataset dictionary and per-observation `Set`
+for each vertex and edge, `build_qualmer_graph` slices a new quality vector for
+every entry, reverse-complement entries reverse into new vectors, and
+`_copy_evidence_data` and `deepcopy` copy the containers, so graphs from
+`build_qualmer_graph` and their copies satisfy it.
+"""
+function _indel_graph_memory_lower_bound(raw_graph::MetaGraphsNext.MetaGraph)::Int
+    seen = Base.IdSet{Any}()
+    total = 0
+    for label in MetaGraphsNext.labels(raw_graph)
+        total += _evidence_container_storage_bytes!(seen, raw_graph[label])
+    end
+    for (source, target) in MetaGraphsNext.edge_labels(raw_graph)
+        total += _evidence_container_storage_bytes!(seen, raw_graph[source, target])
+    end
+    return total
+end
+
+function _evidence_container_storage_bytes!(seen::Base.IdSet{Any}, data)::Int
+    hasproperty(data, :evidence) || return 0
+    evidence = getproperty(data, :evidence)
+    evidence isa Dict || return 0
+    evidence in seen && return 0
+    push!(seen, evidence)
+    total = _dict_storage_bytes(evidence)
+    for observations in values(evidence)
+        observations isa Dict || continue
+        total += _dict_storage_bytes(observations)
+        for entries in values(observations)
+            entries isa Set || continue
+            total += _dict_storage_bytes(entries.dict)
+            for entry in entries
+                total += _evidence_entry_payload_bytes(entry)
+            end
+        end
+    end
+    return total
+end
+
+# The per-array header `Base.summarysize` charges for a vector on Julia 1.10
+# (`4 * sizeof(Int) + 8`). Other versions lay arrays out differently; 0 keeps
+# the bound a bound there.
+const _SUMMARYSIZE_VECTOR_HEADER_BYTES =
+    VERSION < v"1.11" ? 4 * sizeof(Int) + 8 : 0
+
+_summarysize_vector_bytes(vector::AbstractVector)::Int =
+    _SUMMARYSIZE_VECTOR_HEADER_BYTES + Int(Core.sizeof(vector))
+
+_dict_storage_bytes(dict::Dict)::Int = Int(Core.sizeof(dict)) +
+                                       _summarysize_vector_bytes(dict.slots) +
+                                       _summarysize_vector_bytes(dict.keys) +
+                                       _summarysize_vector_bytes(dict.vals)
+
+_evidence_entry_payload_bytes(entry)::Int = 0
+_evidence_entry_payload_bytes(entry::Mycelia.Rhizomorph.QualityEvidenceEntry)::Int =
+    _summarysize_vector_bytes(entry.quality_scores)
+function _evidence_entry_payload_bytes(
+        entry::Mycelia.Rhizomorph.EdgeQualityEvidenceEntry,
+)::Int
+    return _summarysize_vector_bytes(entry.from_quality) +
+           _summarysize_vector_bytes(entry.to_quality)
+end
+
+"""
+    _indel_graph_bytes_prove_overflow(variants, graph_bytes_lower_bound, memory_limit) -> Bool
+
+True only when `variants` and `memory_limit` are positive and
+`variants * graph_bytes_lower_bound > memory_limit` (computed without overflow).
+
+The measured rule in `_indel_graph_variants_fit_memory` refuses when
+`(variants - 1) * graph_bytes > memory_limit - live_bytes`. The graph is part of
+the live heap, so `live_bytes >= graph_bytes` (the premise of
+`_indel_live_heap_proves_fit`), and the left side plus `live_bytes` is then at
+least `variants * graph_bytes >= variants * graph_bytes_lower_bound`. A true
+result therefore implies that rule refuses at any live-heap reading when
+`graph_bytes` is the graph's full size. `Base.summarysize` can undercount (see
+`_indel_graph_memory_lower_bound`), so near the limit the walk-based rule can
+still admit where this refuses; that admission rests on an undercount and
+varies between runs.
+"""
+function _indel_graph_bytes_prove_overflow(
+        variants::Int,
+        graph_bytes_lower_bound::Int,
+        memory_limit::Int,
+)::Bool
+    (variants > 0 && memory_limit > 0 && graph_bytes_lower_bound >= 0) || return false
+    return graph_bytes_lower_bound > fld(memory_limit, variants)
 end
 
 function _indel_additional_graph_bytes(
@@ -3879,6 +4007,8 @@ function _indel_graph_variants_fit_memory(
         variants::Int,
         memory_limit::Union{Nothing, Int};
         measure_graph_bytes = _indel_graph_memory_bytes,
+        measure_graph_lower_bound = _indel_graph_memory_lower_bound,
+        read_live_bytes = _indel_gc_live_bytes,
 )::Bool
     variants > 0 || throw(ArgumentError("variants must be positive, got $variants"))
     memory_limit === nothing && return true
@@ -3887,12 +4017,19 @@ function _indel_graph_variants_fit_memory(
     # `Base.summarysize`, which is slow on large graphs. When even `variants`
     # copies of the whole live heap fit, the graph fits too, assuming its
     # measured size does not exceed the live heap (see
-    # `_indel_live_heap_proves_fit`); skip the walk. Otherwise measure the graph.
+    # `_indel_live_heap_proves_fit`); skip the walk.
     _indel_live_heap_proves_fit(
-        variants, Int(Base.gc_live_bytes()), memory_limit) && return true
+        variants, read_live_bytes(), memory_limit) && return true
+    # When `variants` copies of a lower bound on the graph already exceed the
+    # limit, the exact rule refuses at any live-heap reading (see
+    # `_indel_graph_bytes_prove_overflow`); skip the walk. The bound is one typed
+    # pass with no identity table, so it costs far less than the walk.
+    _indel_graph_bytes_prove_overflow(
+        variants, measure_graph_lower_bound(raw_graph), memory_limit) && return false
+    # Otherwise measure the graph.
     graph_bytes = measure_graph_bytes(raw_graph)
     return _indel_graph_bytes_fit(
-        graph_bytes, variants, Int(Base.gc_live_bytes()), memory_limit)
+        graph_bytes, variants, read_live_bytes(), memory_limit)
 end
 
 """
@@ -3919,12 +4056,30 @@ function _indel_graph_bytes_fit(
            memory_limit - live_bytes
 end
 
+# The live-heap reading the memory-fit rules use; tests inject their own.
+_indel_gc_live_bytes()::Int = Int(Base.gc_live_bytes())
+
 function _indel_graph_memory_telemetry(
         raw_graph::MetaGraphsNext.MetaGraph,
         variants::Int,
         memory_limit::Union{Nothing, Int},
         status::String,
 )::Dict{String, Any}
+    # When the lower bound alone proves the overflow, the fit rule refused without
+    # measuring the graph; report that bound rather than paying for the walk here.
+    if memory_limit !== nothing
+        graph_bytes_lower_bound = _indel_graph_memory_lower_bound(raw_graph)
+        if _indel_graph_bytes_prove_overflow(
+                variants, graph_bytes_lower_bound, memory_limit)
+            return Dict{String, Any}(
+                "graph_cleanup_status" => status,
+                "graph_bytes_lower_bound" => graph_bytes_lower_bound,
+                "current_live_bytes" => Int(Base.gc_live_bytes()),
+                "projected_graph_variants" => variants,
+                "memory_limit" => memory_limit,
+            )
+        end
+    end
     graph_bytes = _indel_graph_memory_bytes(raw_graph)
     current_live_bytes = Int(Base.gc_live_bytes())
     additional_bytes = _indel_additional_graph_bytes(graph_bytes, variants)
@@ -3938,6 +4093,33 @@ function _indel_graph_memory_telemetry(
         "projected_peak_bytes" => projected_peak,
         "memory_limit" => memory_limit,
     )
+end
+
+"""
+    _indel_graph_memory_preflight_refuses(raw_graph, memory_limit) -> Bool
+
+True when every memory-fit check a frontier schedule could make on `raw_graph`
+(two or four graph variants, in the schedule and in the substitution-decode
+gate) must refuse: the live heap does not prove a two-variant fit, and twice a
+lower bound on the graph already exceeds `memory_limit`
+(`_indel_graph_bytes_prove_overflow`). Under the premise that the graph is part
+of the live heap, no later live-heap reading can admit either, so the outcome of
+the frontier probes cannot change the decision: every window ends on the
+substitution kernel and the substitution-decode gate turns the pass's decode
+off.
+"""
+function _indel_graph_memory_preflight_refuses(
+        raw_graph::MetaGraphsNext.MetaGraph,
+        memory_limit::Union{Nothing, Int};
+        measure_graph_lower_bound = _indel_graph_memory_lower_bound,
+        read_live_bytes = _indel_gc_live_bytes,
+)::Bool
+    memory_limit === nothing && return false
+    memory_limit <= 0 && return true
+    _indel_live_heap_proves_fit(2, read_live_bytes(), memory_limit) &&
+        return false
+    return _indel_graph_bytes_prove_overflow(
+        2, measure_graph_lower_bound(raw_graph), memory_limit)
 end
 
 function _try_build_correction_weighted_graph(
@@ -3968,6 +4150,7 @@ function _evaluate_indel_frontier_schedule_impl(
         clean_graph!::C,
         weighted_graph_builder::W,
         probe_tasks::Int,
+        memory_preflight::Bool,
 )::NamedTuple where {C, W}
     candidates, read_sequences = _indel_candidate_windows(
         reads, k, hard_vertices, skip_flags, graph_mode)
@@ -4007,6 +4190,37 @@ function _evaluate_indel_frontier_schedule_impl(
             raw_metrics = Dict{Symbol, Any}[],
             cleaned_metrics = Dict{Symbol, Any}[],
             cleanup = Dict{String, Any}(),
+        )
+    end
+
+    # When no memory-fit check can admit (see
+    # `_indel_graph_memory_preflight_refuses`), the probes below cannot change the
+    # decision; on a large graph they cost hours. Return the substitution routing
+    # the probed path ends in, without evaluating any window.
+    if memory_preflight &&
+       _indel_graph_memory_preflight_refuses(raw_graph, memory_limit)
+        return (
+            graph = raw_graph,
+            raw_weighted_graph = nothing,
+            cleaned_graph = nothing,
+            cleaned_weighted_graph = nothing,
+            window_sources,
+            admitted = false,
+            requested,
+            admitted_windows = 0,
+            rejected_windows = requested,
+            graph_source = :substitution,
+            decision_reason = :graph_memory_preflight,
+            raw_evaluated = 0,
+            cleaned_evaluated = 0,
+            raw_causes,
+            cleaned_causes,
+            raw_work_summary = _indel_frontier_work_summary(raw_works),
+            cleaned_work_summary = _indel_frontier_work_summary(cleaned_works),
+            raw_metrics = Dict{Symbol, Any}[],
+            cleaned_metrics = Dict{Symbol, Any}[],
+            cleanup = _indel_graph_memory_telemetry(
+                raw_graph, 2, memory_limit, "skipped_preflight_memory_limit"),
         )
     end
 
@@ -5597,6 +5811,10 @@ function _improve_read_set_likelihood_impl(
     if substitution_memory_gated
         pass_decode_off = true
         pass_indel_telemetry[:substitution_decode_memory_gated] = true
+        @warn "iterative corrector: the memory limit (or a recovered out-of-memory " *
+              "error) turned decode off for this pass; reads get Stage 0 correction " *
+              "only." k memory_limit decision_reason = get(
+            pass_indel_telemetry, :decision_reason, nothing)
     end
     if verbose && adaptive_gated
         println("  Low-k decode gate (td-9h5r): hard-window gate non-discriminating " *
@@ -5952,10 +6170,19 @@ function _improve_read_set_likelihood_impl(
             @warn "iterative corrector: EVERY read failed to decode with a structural " *
                   "error (empty graph / alphabet-inference miss / config error) — the " *
                   "corrector is not running; 0 improvements is NOT 'nothing to fix'." total_reads structural_errors = struct_swallowed
+        elseif unk_swallowed == total_reads
+            @warn "iterative corrector: EVERY read was skipped as unkmerizable (an N " *
+                  "or IUPAC ambiguity code in each read); nothing was corrected this " *
+                  "pass." total_reads unkmerizable_reads = unk_swallowed
         elseif frac >= 0.5
             @warn "iterative corrector: high swallowed-decode fraction; many reads "*
             "passed through uncorrected (not conflated with 'no likelihood gain')." total_reads structural_errors=struct_swallowed unkmerizable_reads=unk_swallowed fraction=round(
                 frac, digits = 3)
+        elseif unk_swallowed / total_reads >= 0.1
+            @warn "iterative corrector: at least 10% of reads were skipped as " *
+                  "unkmerizable (N or IUPAC ambiguity codes) and pass through " *
+                  "uncorrected." total_reads unkmerizable_reads = unk_swallowed fraction = round(
+                unk_swallowed / total_reads, digits = 3)
         end
     end
 
@@ -6102,7 +6329,8 @@ Find optimal sequence path through graph using maximum likelihood principles.
 Returns improved sequence and likelihood improvement score.
 """
 function find_optimal_sequence_path(sequence::AbstractString, quality, graph, k::Int;
-        graph_mode::Symbol = :canonical)::Tuple{String, Float64}
+        graph_mode::Symbol = :canonical,
+        calibrated_gap_threshold::Union{Float64, Nothing} = nothing)::Tuple{String, Float64}
     quality_string = if quality isa AbstractString
         String(quality)
     elseif quality isa AbstractVector{<:Integer}
@@ -6113,7 +6341,9 @@ function find_optimal_sequence_path(sequence::AbstractString, quality, graph, k:
 
     record = FASTX.FASTQ.Record("input_sequence", sequence, quality_string)
     improved_record,
-    improvement = find_optimal_sequence_path(record, graph, k; graph_mode = graph_mode)
+    improvement = find_optimal_sequence_path(record, graph, k;
+        graph_mode = graph_mode,
+        calibrated_gap_threshold = calibrated_gap_threshold)
     return FASTX.sequence(String, improved_record), improvement
 end
 
@@ -6188,13 +6418,43 @@ function find_optimal_sequence_path(read::FASTX.FASTQ.Record, graph, k::Int;
 end
 
 """
+    _corrector_read_alphabet(graph, sequence_string) -> Symbol
+
+Alphabet used to k-merize a read against the corrector `graph`. Content
+detection (`detect_alphabet`) is used unchanged, except that a read classified as
+`:AA` on a nucleotide k-mer graph is read as that graph's nucleotide alphabet.
+Content detection labels a DNA read carrying IUPAC ambiguity codes (for example
+`K`, `M`, `R`, `S`, `Y`, which are also amino-acid letters) as protein; k-merizing
+it as protein and looking the protein k-mers up in a DNA graph throws a
+`MethodError` that aborts the threaded batch. Read as DNA instead, the 2-bit
+k-mer iterator throws `BioSequences.EncodeError` on the ambiguous base, which the
+callers already handle by skipping and counting the read, exactly as for `N`.
+"""
+function _corrector_read_alphabet(graph, sequence_string::AbstractString)::Symbol
+    alphabet = Mycelia.detect_alphabet(sequence_string)
+    alphabet == :AA || return alphabet
+    nucleotide = _corrector_graph_nucleotide_alphabet(graph)
+    return nucleotide === nothing ? alphabet : nucleotide
+end
+
+_corrector_graph_nucleotide_alphabet(graph)::Union{Nothing, Symbol} = nothing
+
+function _corrector_graph_nucleotide_alphabet(
+        graph::MetaGraphsNext.MetaGraph{C, G, L},
+)::Union{Nothing, Symbol} where {C, G, L}
+    L <: Kmers.Kmer{<:BioSequences.DNAAlphabet} && return :DNA
+    L <: Kmers.Kmer{<:BioSequences.RNAAlphabet} && return :RNA
+    return nothing
+end
+
+"""
 Calculate likelihood of a FASTQ read given the current graph.
 """
 function calculate_read_likelihood(
         read::FASTX.FASTQ.Record, graph, k::Int; graph_mode::Symbol = :canonical)::Float64
     # Detect sequence type dynamically using existing alphabets.jl functions
     sequence_string = FASTX.sequence(String, read)
-    alphabet = Mycelia.detect_alphabet(sequence_string)
+    alphabet = _corrector_read_alphabet(graph, sequence_string)
     sequence_type = Mycelia.alphabet_to_biosequence_type(alphabet)
 
     sequence = Mycelia.extract_typed_sequence(read, sequence_type)
@@ -7226,7 +7486,7 @@ function try_viterbi_path_improvement(read::FASTX.FASTQ.Record,
                           Mycelia.Rhizomorph.SoftEdgeWeightAccumulator()
     try
         sequence_string = FASTX.sequence(String, read)
-        alphabet = Mycelia.detect_alphabet(sequence_string)
+        alphabet = _corrector_read_alphabet(graph, sequence_string)
         sequence_type = Mycelia.alphabet_to_biosequence_type(alphabet)
         sequence = Mycelia.extract_typed_sequence(read, sequence_type)
         # NOTE: `_record_kmer_iterator` uses a 2-bit (unambiguous) k-mer iterator,
@@ -7620,7 +7880,9 @@ function try_viterbi_path_improvement(read::FASTX.FASTQ.Record,
 end
 
 function try_viterbi_path_improvement(
-        sequence::AbstractString, quality, graph, k::Int; graph_mode::Symbol = :canonical)
+        sequence::AbstractString, quality, graph, k::Int;
+        graph_mode::Symbol = :canonical,
+        calibrated_gap_threshold::Union{Float64, Nothing} = nothing)
     quality_string = if quality isa AbstractString
         String(quality)
     elseif quality isa AbstractVector{<:Integer}
@@ -7630,7 +7892,9 @@ function try_viterbi_path_improvement(
     end
 
     record = FASTX.FASTQ.Record("input_sequence", sequence, quality_string)
-    result = try_viterbi_path_improvement(record, graph, k; graph_mode = graph_mode)
+    result = try_viterbi_path_improvement(record, graph, k;
+        graph_mode = graph_mode,
+        calibrated_gap_threshold = calibrated_gap_threshold)
     if result === nothing
         return nothing
     end

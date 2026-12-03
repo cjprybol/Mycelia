@@ -24,6 +24,12 @@ import Statistics
 # demanded a 16,890 bp contig that a fragmented assembly cannot reach.
 include(joinpath(@__DIR__, "quast_min_contig.jl"))
 
+# assembly_size_ratio, most_contiguous_score, most_contiguous_k_row: shared with
+# t4_ksweep.jl (td-ouix). The size column is a size ratio, not QUAST genome
+# fraction; CSVs written before this change call it genome_fraction, see
+# benchmarking/results/size_ratio_caveat_real_genome_benchmark.md.
+include(joinpath(@__DIR__, "ksweep_selection.jl"))
+
 # === Configuration ===
 
 TIER = let
@@ -198,7 +204,7 @@ println("\nAssembly results: $(DataFrames.nrow(assembly_results)) runs completed
 println("\n--- Phase 3: Quality assessment ---")
 
 # Add quality columns
-assembly_results[!, :genome_fraction] = fill(0.0, DataFrames.nrow(assembly_results))
+assembly_results[!, :size_ratio] = fill(0.0, DataFrames.nrow(assembly_results))
 assembly_results[!, :largest_contig] = fill(0, DataFrames.nrow(assembly_results))
 assembly_results[!, :n50] = fill(0, DataFrames.nrow(assembly_results))
 assembly_results[!, :gc_content] = fill(0.0, DataFrames.nrow(assembly_results))
@@ -213,9 +219,9 @@ for row_idx in 1:DataFrames.nrow(assembly_results)
             assembly_results[row_idx, :largest_contig] = metrics.largest_contig
             assembly_results[row_idx, :n50] = metrics.n50
             assembly_results[row_idx, :gc_content] = round(metrics.gc_content; digits = 3)
-            # Genome fraction: total assembled / reference size
-            assembly_results[row_idx, :genome_fraction] = round(
-                assembly_results[row_idx, :total_length] / ref_size * 100; digits = 1)
+            # Size ratio (not QUAST genome fraction): total assembled / reference size.
+            assembly_results[row_idx, :size_ratio] = assembly_size_ratio(
+                assembly_results[row_idx, :total_length], ref_size)
         catch e
             @warn "Metrics failed for row $row_idx" exception = e
         end
@@ -228,7 +234,7 @@ println("\n--- Results Summary ---")
 
 # Select display columns
 display_cols = [:genome, :ref_size, :k, :n_contigs, :total_length,
-    :largest_contig, :n50, :gc_content, :genome_fraction, :runtime_s]
+    :largest_contig, :n50, :gc_content, :size_ratio, :runtime_s]
 summary_df = assembly_results[:, display_cols]
 println(summary_df)
 
@@ -238,14 +244,14 @@ csv_path = joinpath(results_dir, "real_genome_benchmark_$(timestamp).csv")
 CSV.write(csv_path, summary_df)
 println("\nResults saved to: $csv_path")
 
-# Best k per genome
-println("\n--- Best k per genome (by genome fraction) ---")
+# Most contiguous k per genome (n50/n_contigs, not accuracy and not argmax of the size ratio).
+println("\n--- Most contiguous k per genome (by n50/n_contigs) ---")
 for gname in unique(assembly_results.genome)
     subset = filter(r -> r.genome == gname, assembly_results)
     if DataFrames.nrow(subset) > 0
-        best_idx = argmax(subset.genome_fraction)
-        best = subset[best_idx, :]
-        println("  $gname: k=$(best.k) -> $(best.n_contigs) contigs, $(best.genome_fraction)% coverage, $(best.runtime_s)s")
+        best = most_contiguous_k_row(subset)
+        println("  $gname: most contiguous k=$(best.k) -> $(best.n_contigs) contigs, n50=$(best.n50), " *
+                "size_ratio=$(best.size_ratio)%, $(best.runtime_s)s")
     end
 end
 

@@ -176,18 +176,46 @@ function predict_isotonic(model::NamedTuple,
 end
 
 """
-    fit_logistic_map(scores, labels; iters=500, lr=0.1) -> NamedTuple
+    fit_logistic_map(scores, labels; iters=500, lr=0.1, l2=3.0) -> NamedTuple
 
 Fit a Platt-style single-feature logistic probability map
 `P(true | score) = 1 / (1 + exp(-(a + b*score)))` by gradient descent on the
 standardized score, folded back to raw-score space. Returns `(a, b)` — the
-raw-space intercept and slope. Mirrors the standardize→fit→unfold structure of
-the repo's `fit_logistic_fusion`, but with a single feature and no Mycelia
-dependency. Two parameters, strictly monotone, so it inverts cleanly to a single
-raw gap cutoff (see `logistic_gap_for_probability`).
+raw-space intercept and slope.
+
+Regularization. The objective is the SUMMED log-loss plus `(l2/2)·β²` on the
+standardized slope β (the scikit-learn convention), so each step is
+`β -= lr*(gβ + l2*β)/n`. The intercept is not penalized, so it can still match
+an imbalanced base rate. Dividing the penalty by `n` means its effect vanishes
+as the sample grows: it keeps the slope well-defined on small, linearly
+separable samples, where an unregularized fit grows with the iteration cap,
+but it barely moves a fit on a large non-separable sample.
+
+The default `l2 = 3.0` was chosen with a pure-Python port of this loop (same
+init, `lr`, iteration count and update order; a model, not a Julia run).
+Two constraints. First, on the 100-point separable fixture in
+`test/4_assembly/gap_calibration_fitters_test.jl`, the 200- and 2000-iteration
+slopes must agree within 10%: l2 = 3.0 gives 0.928 vs 1.003 (7.5%). The
+smallest passing value is about 2.4, and l2 = 0 gives 45%. Second, on
+non-separable data (n = 3000, x ~ N(0,1), true slopes 1, 2 and 4) the slope
+at the default 500 iterations must stay within 5% of the unpenalized fit:
+the worst shrinkage over 200 seeds is 0.84%, 1.42% and 2.01%. At convergence
+(3000 iterations) the slope-4 shrinkage is larger, 5.6–6.2% over three seeds,
+and even l2 = 2.4 (the smallest passing value) gives 4.5–5.1%. No value that
+passes the separable check keeps a converged steep slope reliably within 5% at
+n = 3000; the default stops at 500 iterations, where it does.
+
+This changes default outputs relative to the earlier unregularized fit,
+most visibly on small or separable samples. Pass `l2 = 0.0` to reproduce the
+unregularized fit.
+
+Mirrors the standardize→fit→unfold structure of the repo's
+`fit_logistic_fusion`, but with a single feature and no Mycelia dependency. Two parameters, strictly monotone, so it inverts cleanly to
+a single raw gap cutoff (see `logistic_gap_for_probability`).
 """
 function fit_logistic_map(scores::AbstractVector{<:Real},
-        labels::AbstractVector{Bool}; iters::Int = 500, lr::Float64 = 0.1)::NamedTuple
+        labels::AbstractVector{Bool}; iters::Int = 500, lr::Float64 = 0.1,
+        l2::Float64 = 3.0)::NamedTuple
     length(scores) == length(labels) ||
         throw(ArgumentError("scores and labels must have equal length"))
     isempty(scores) && throw(ArgumentError("scores and labels must be non-empty"))
@@ -209,8 +237,11 @@ function fit_logistic_map(scores::AbstractVector{<:Real},
             gα += err
             gβ += err * z[i]
         end
-        α -= lr * gα / n
-        β -= lr * gβ / n
+        # Penalize the slope only. Shrinking the intercept pulls probabilities
+        # toward 0.5 when the labels are imbalanced (td-ufsu). The penalty sits
+        # on the SUMMED loss, so dividing by n makes it vanish as n grows.
+        α -= lr * (gα / n)
+        β -= lr * (gβ + l2 * β) / n
     end
     # Fold the standardized (α, β) back to raw-score space:
     # α + β*(x-μ)/σ = (α - β*μ/σ) + (β/σ)*x.
