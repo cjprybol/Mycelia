@@ -2708,6 +2708,30 @@ function indel_graph_layout(graph)
     )
 end
 
+"""
+Order-independent fingerprint of every vertex's and edge's evidence: observation
+counts plus a hash of each entry's field values, with vectors hashed by content.
+"""
+function indel_graph_data_fingerprints(graph)
+    entry_hash(entry) = hash(Tuple(
+        (value = getfield(entry, name); value isa AbstractVector ? Tuple(value) : value)
+        for name in fieldnames(typeof(entry))))
+    function fingerprint(data)
+        h = UInt(0)
+        for (dataset, observations) in data.evidence,
+            (observation, entries) in observations, entry in entries
+
+            h ⊻= hash((dataset, observation, entry_hash(entry)))
+        end
+        return (Mycelia.Rhizomorph.count_total_observations(data), h)
+    end
+    vertices = Dict(label => fingerprint(graph[label])
+                    for label in MetaGraphsNext.labels(graph))
+    edges = Dict(edge => fingerprint(graph[edge...])
+                 for edge in MetaGraphsNext.edge_labels(graph))
+    return (vertices, edges)
+end
+
 Test.@testset "Corrector graph topology copy matches deepcopy" begin
     rng = StableRNGs.StableRNG(4012)
     raw = indel_topology_copy_fixture(rng)
@@ -2773,30 +2797,6 @@ Test.@testset "Corrector graph topology copy matches deepcopy" begin
     Mycelia.Rhizomorph.add_evidence!(
         copied[label], dataset, "topology_copy_control", entry)
     Test.@test indel_graph_data_fingerprints(raw) != raw_data
-end
-
-"""
-Order-independent fingerprint of every vertex's and edge's evidence: observation
-counts plus a hash of each entry's field values, with vectors hashed by content.
-"""
-function indel_graph_data_fingerprints(graph)
-    entry_hash(entry) = hash(Tuple(
-        (value = getfield(entry, name); value isa AbstractVector ? Tuple(value) : value)
-        for name in fieldnames(typeof(entry))))
-    function fingerprint(data)
-        h = UInt(0)
-        for (dataset, observations) in data.evidence,
-            (observation, entries) in observations, entry in entries
-
-            h ⊻= hash((dataset, observation, entry_hash(entry)))
-        end
-        return (Mycelia.Rhizomorph.count_total_observations(data), h)
-    end
-    vertices = Dict(label => fingerprint(graph[label])
-                    for label in MetaGraphsNext.labels(graph))
-    edges = Dict(edge => fingerprint(graph[edge...])
-                 for edge in MetaGraphsNext.edge_labels(graph))
-    return (vertices, edges)
 end
 
 Test.@testset "A shared frontier set pool does not change probe metrics" begin
