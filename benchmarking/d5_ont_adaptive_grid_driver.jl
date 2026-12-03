@@ -562,10 +562,13 @@ const EMPTY_CORRECTOR_TELEMETRY = NamedTuple{CORRECTOR_TELEMETRY_KEYS}(
 
 Per-pass telemetry of an `:iterative` assembly, keyed by
 `CORRECTOR_TELEMETRY_KEYS`. A pass's decode fraction is 0 whenever decode was off
-in it, for any reason: the memory gate, the density gate, the k floor, or no read
-left to decode. `memory_gated_per_pass` (`1`/`0`, from the per-pass rung
-telemetry) marks the passes where the memory gate was the reason.
-`n_corrector_passes` shows a ladder cut short. With zero passes the mean decode
+in it, for any reason: the decode memory gate, the density gate, the k floor, or
+no read left to decode. `memory_gated_per_pass` (`1`/`0`, from the per-pass rung
+telemetry's `substitution_decode_memory_gated`) marks the passes where the decode
+memory gate was the reason. It does not cover the ladder-level memory stop, which
+ends the ladder without completing (or marking) a pass. `n_corrector_passes` is
+the number of passes run; a ladder cut short shows only against its planned
+length, and early convergence also shortens it. With zero passes the mean decode
 fraction is `missing` (the assembler's `0.0` default is not a measurement) and the
 per-pass fields are `"none"`, so they never read back as missing. A key the
 assembler did not report, or per-pass lists of different lengths, raise an error.
