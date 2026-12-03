@@ -2565,6 +2565,15 @@ Test.@testset "Indel frontier probe metrics on a branching graph match master" b
     end
 end
 
+function indel_summarysize_without_gc(object)::Int
+    was_enabled = Base.GC.enable(false)
+    try
+        return Int(Base.summarysize(object))
+    finally
+        Base.GC.enable(was_enabled)
+    end
+end
+
 Test.@testset "Graph-size lower bound refuses an indel memory fit without measuring" begin
     # Pure rule: variants * lower_bound > limit, without overflow.
     Test.@test Mycelia._indel_graph_bytes_prove_overflow(2, 11, 21)
@@ -2590,7 +2599,9 @@ Test.@testset "Graph-size lower bound refuses an indel memory fit without measur
     for mode in (:singlestrand, :canonical, :doublestrand)
         graph = Mycelia.Rhizomorph.build_qualmer_graph(reads, k; mode = mode)
         lower = Mycelia._indel_graph_memory_lower_bound(graph)
-        measured = Mycelia._indel_graph_memory_bytes(graph)
+        # Base.summarysize can undercount when a collection reuses the address of
+        # a box it already saw, so compare against a walk with collection off.
+        measured = indel_summarysize_without_gc(graph)
         Test.@test 0 < lower < measured
         # The bound tracks the walk closely; a loose bound would rarely fire.
         Test.@test lower >= measured ÷ 2
@@ -2598,7 +2609,7 @@ Test.@testset "Graph-size lower bound refuses an indel memory fit without measur
         Test.@test Mycelia._indel_graph_memory_lower_bound(copied) == lower
         Mycelia.Rhizomorph.clean_corrector_graph!(copied; k = k)
         Test.@test Mycelia._indel_graph_memory_lower_bound(copied) <=
-                   Mycelia._indel_graph_memory_bytes(copied)
+                   indel_summarysize_without_gc(copied)
     end
 
     graph = Mycelia.Rhizomorph.build_qualmer_graph(reads, k; mode = :doublestrand)
@@ -2622,7 +2633,7 @@ Test.@testset "Graph-size lower bound refuses an indel memory fit without measur
     Test.@test Mycelia._indel_graph_memory_lower_bound(aliased) ==
                Mycelia._indel_graph_memory_lower_bound(single)
     Test.@test Mycelia._indel_graph_memory_lower_bound(aliased) <=
-               Mycelia._indel_graph_memory_bytes(aliased)
+               indel_summarysize_without_gc(aliased)
 
     # Under a limit the bound already exceeds, the rule refuses without the walk,
     # and the walk-based rule agrees.

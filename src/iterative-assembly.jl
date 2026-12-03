@@ -3725,9 +3725,20 @@ end
 """
     _indel_graph_memory_lower_bound(raw_graph) -> Int
 
-A lower bound on `_indel_graph_memory_bytes(raw_graph)` (`Base.summarysize`)
-computed in one typed pass over the vertex and edge evidence, without the
-identity table `Base.summarysize` keeps for every object it visits.
+A lower bound on the bytes `Base.summarysize(raw_graph)` reports when no garbage
+collection runs during its walk, computed in one typed pass over the vertex and
+edge evidence without the identity table `Base.summarysize` keeps for every
+object it visits.
+
+With collection enabled, `Base.summarysize` (and so `_indel_graph_memory_bytes`)
+can report less, and different amounts on repeated calls. It identifies objects
+by address, and every immutable element it reads out of an array (a `Set` in a
+dictionary's values, a vertex-data tuple) is boxed into a fresh temporary; once a
+collection frees those boxes, a later box can reuse an address already marked as
+seen, and that element's whole subtree is skipped. Measured on a Lambda ONT
+95%/10x k=11 doublestrand corrector graph: 1.557, 1.681 and 1.681 GB in three
+calls, 2.570 GB with collection disabled; this bound gave 2.345 GB. So this bound
+can exceed what a given `_indel_graph_memory_bytes` call returns.
 
 It charges what `Base.summarysize` charges for the evidence of a full-evidence
 graph: for each dictionary (each vertex's and edge's `evidence` dictionary, its
@@ -3812,13 +3823,16 @@ end
 True only when `variants` and `memory_limit` are positive and
 `variants * graph_bytes_lower_bound > memory_limit` (computed without overflow).
 
-The exact rule in `_indel_graph_variants_fit_memory` refuses when
+The measured rule in `_indel_graph_variants_fit_memory` refuses when
 `(variants - 1) * graph_bytes > memory_limit - live_bytes`. The graph is part of
 the live heap, so `live_bytes >= graph_bytes` (the premise of
 `_indel_live_heap_proves_fit`), and the left side plus `live_bytes` is then at
 least `variants * graph_bytes >= variants * graph_bytes_lower_bound`. A true
-result therefore implies the exact rule refuses at any live-heap reading,
-including the one it takes after measuring.
+result therefore implies that rule refuses at any live-heap reading when
+`graph_bytes` is the graph's full size. `Base.summarysize` can undercount (see
+`_indel_graph_memory_lower_bound`), so near the limit the walk-based rule can
+still admit where this refuses; that admission rests on an undercount and
+varies between runs.
 """
 function _indel_graph_bytes_prove_overflow(
         variants::Int,
