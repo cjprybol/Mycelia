@@ -15,6 +15,7 @@
 import Test
 import Mycelia
 import FASTX
+import Graphs
 import Kmers
 import MetaGraphsNext
 import Random
@@ -28,6 +29,7 @@ const _CGC_BASES = ['A', 'C', 'G', 'T']
 _cgc_backbone(rng, L) = join(rand(rng, _CGC_BASES, L))
 
 _cgc_fasta(id, seq) = FASTX.FASTA.Record(id, seq)
+randperm_indices(rng, n, m) = Random.randperm(rng, n)[1:min(m, n)]
 
 # Coverage (evidence count) of a k-mer label in a graph, or 0 if absent.
 function _cgc_cov(graph, label)
@@ -393,5 +395,71 @@ Test.@testset "corrector graph cleanup primitives (td-969e)" begin
 
         Test.@test res.components_pruned == 0             # guard binding despite no size cap
         Test.@test haskey(graph, rc_kmer)
+    end
+end
+
+# `clip_error_tips!` reads a directed graph's adjacency lists directly instead of
+# rebuilding label-keyed indexes from `edge_labels` every round. Every lookup it
+# makes must agree with the indexes, including after vertex deletions reassign
+# vertex codes.
+Test.@testset "clip_error_tips!: live adjacency matches edge-label indexes" begin
+    rng = Random.MersenneTwister(1265)
+    genome = _cgc_backbone(rng, 600)
+    records = FASTX.FASTQ.Record[]
+    for read_index in 1:60
+        start = rand(rng, 1:450)
+        read = collect(genome[start:(start + 149)])
+        for position in eachindex(read)
+            if rand(rng) < 0.02
+                read[position] = rand(rng, setdiff(_CGC_BASES, [read[position]]))
+            end
+        end
+        sequence = String(read)
+        push!(records, FASTX.FASTQ.Record(
+            "read_$(read_index)", sequence, repeat("I", length(sequence))))
+    end
+    graph = _CGC.build_qualmer_graph(records, 11; mode = :doublestrand)
+    Test.@test Graphs.is_directed(graph)
+    T = eltype(collect(MetaGraphsNext.labels(graph)))
+    Test.@test _CGC._tip_adjacency(graph, T) isa _CGC._LiveTipAdjacency
+
+    for round in 1:4
+        live = _CGC._LiveTipAdjacency(graph)
+        indexed = _CGC._IndexedTipAdjacency{T}(
+            _CGC._build_out_adjacency_index(graph, T),
+            _CGC._build_in_adjacency_index(graph, T))
+        lookups = 0
+        mismatches = 0
+        walks = 0
+        for v in MetaGraphsNext.labels(graph)
+            for backward in (true, false)
+                lookups += 1
+                live_count = _CGC._tip_step_count(live, v, backward)
+                mismatches += live_count != _CGC._tip_step_count(indexed, v, backward)
+                if live_count >= 1
+                    mismatches += _CGC._tip_first_step(live, v, backward) !=
+                                  _CGC._tip_first_step(indexed, v, backward)
+                end
+            end
+            mismatches += _CGC._tip_outdegree(live, v) != _CGC._tip_outdegree(indexed, v)
+            mismatches += _CGC._tip_indegree(live, v) != _CGC._tip_indegree(indexed, v)
+            od = _CGC._tip_outdegree(indexed, v)
+            id = _CGC._tip_indegree(indexed, v)
+            if (od == 0 && id >= 1) || (id == 0 && od >= 1)
+                backward = od == 0
+                walks += 1
+                mismatches += _CGC._collect_dangling_tip(v, live, 33, T; backward) !=
+                              _CGC._collect_dangling_tip(v, indexed, 33, T; backward)
+            end
+        end
+        Test.@test lookups > 0
+        Test.@test walks > 0
+        Test.@test mismatches == 0
+        # Delete a few vertices (codes are reassigned by swap-with-last) and
+        # compare again on the modified graph.
+        labels = collect(MetaGraphsNext.labels(graph))
+        for v in labels[randperm_indices(rng, length(labels), 25)]
+            delete!(graph, v)
+        end
     end
 end

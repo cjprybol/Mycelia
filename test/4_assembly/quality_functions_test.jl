@@ -21,6 +21,7 @@
 
 import Test
 import Mycelia
+import StableRNGs
 import BioSequences
 import FASTX
 import Kmers
@@ -369,6 +370,63 @@ Test.@testset "lightweight and ultralight paths reject sub-33 bytes" begin
                 Mycelia.Rhizomorph.add_evidence!(edge, "ds", "obs2", bad_to_after_from)
             end
         end
+    end
+end
+
+Test.@testset "Vertex quality summaries match the per-position formula" begin
+    rng = StableRNGs.StableRNG(266)
+    kmer = Kmers.DNAKmer{7}("ACGTACG")
+    vertex = Mycelia.Rhizomorph.QualmerVertexData(kmer)
+    for read_index in 1:37, copy_index in 1:rand(rng, 1:3)
+        quality = UInt8.(rand(rng, 33:73, 7))
+        Mycelia.Rhizomorph.add_evidence!(vertex, "dataset_01", "read_$(read_index)",
+            Mycelia.Rhizomorph.QualityEvidenceEntry(
+                read_index * 10 + copy_index, Mycelia.Rhizomorph.Forward, quality))
+    end
+    vectors = Vector{UInt8}[]
+    for observations in values(vertex.evidence["dataset_01"])
+        for entry in observations
+            push!(vectors, entry.quality_scores)
+        end
+    end
+    expected_mean = [sum([Float64(v[pos] - 0x21) for v in vectors]) / length(vectors)
+                     for pos in 1:7]
+    expected_joint = [UInt8(clamp(sum(Int(v[pos] - 0x21) for v in vectors), 0, 255))
+                      for pos in 1:7]
+    mean = Mycelia.Rhizomorph.get_vertex_mean_quality(vertex, "dataset_01")
+    joint = Mycelia.Rhizomorph.get_vertex_joint_quality(vertex, "dataset_01")
+    Test.@test mean == expected_mean
+    Test.@test all(map(===, mean, expected_mean))
+    Test.@test joint == expected_joint
+
+    # Per-position sums that differ and stay below the 255 cap, so the joint
+    # summary must keep the positions apart (the case above saturates at 255).
+    small = Mycelia.Rhizomorph.QualmerVertexData(Kmers.DNAKmer{3}("ACG"))
+    Mycelia.Rhizomorph.add_evidence!(small, "dataset_01", "read_a",
+        Mycelia.Rhizomorph.QualityEvidenceEntry(
+            1, Mycelia.Rhizomorph.Forward, UInt8[5, 10, 20] .+ 0x21))
+    Mycelia.Rhizomorph.add_evidence!(small, "dataset_01", "read_b",
+        Mycelia.Rhizomorph.QualityEvidenceEntry(
+            1, Mycelia.Rhizomorph.Forward, UInt8[1, 2, 3] .+ 0x21))
+    Test.@test Mycelia.Rhizomorph.get_vertex_joint_quality(small, "dataset_01") ==
+               UInt8[6, 12, 23]
+    Test.@test Mycelia.Rhizomorph.get_vertex_mean_quality(small, "dataset_01") ==
+               [3.0, 6.0, 11.5]
+
+    bad = Mycelia.Rhizomorph.QualmerVertexData(kmer)
+    Mycelia.Rhizomorph.add_evidence!(bad, "dataset_01", "read_bad",
+        Mycelia.Rhizomorph.QualityEvidenceEntry(1, Mycelia.Rhizomorph.Forward,
+            UInt8[40, 40, 20, 40, 40, 40, 40]))
+    for summary in (Mycelia.Rhizomorph.get_vertex_mean_quality,
+        Mycelia.Rhizomorph.get_vertex_joint_quality)
+        failure = try
+            summary(bad, "dataset_01")
+            nothing
+        catch exception
+            exception
+        end
+        Test.@test failure isa ArgumentError
+        Test.@test occursin("below the Phred+33 offset", sprint(showerror, failure))
     end
 end
 

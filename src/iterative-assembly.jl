@@ -3629,7 +3629,8 @@ function _probe_indel_window(
         config::Any,
         graph_mode::Symbol,
         work_limit::Int,
-        graph_summary::NamedTuple,
+        graph_summary::NamedTuple;
+        frontier_pool = nothing,
 )::Any
     window_sequence = sequence[window]
     observations = [kmer for (kmer, _) in Kmers.UnambiguousDNAMers{k}(window_sequence)]
@@ -3639,6 +3640,7 @@ function _probe_indel_window(
         strand_mode = graph_mode,
         work_limit = work_limit,
         graph_summary = graph_summary,
+        frontier_pool = frontier_pool,
     )
 end
 
@@ -3650,12 +3652,13 @@ function _probe_indel_window_metric(
         config::Any,
         graph_mode::Symbol,
         work_limit::Int,
-        graph_summary::NamedTuple,
+        graph_summary::NamedTuple;
+        frontier_pool = nothing,
 )::Tuple{Dict{Symbol, Any}, Bool}
     try
         metrics = _probe_indel_window(
             graph, sequence, window, k, config, graph_mode, work_limit,
-            graph_summary)
+            graph_summary; frontier_pool = frontier_pool)
         return (
             _indel_frontier_metrics_dict(metrics),
             _indel_frontier_admitted(metrics, work_limit),
@@ -3672,6 +3675,158 @@ function _probe_indel_window_metric(
     end
 end
 
+"""
+    _probe_indel_windows(graph, read_sequences, candidates, selected, k, config,
+        graph_mode, work_limit, summary, pools) -> Vector
+
+Probe windows `candidates[i]` for `i` in `selected` and return their
+`_probe_indel_window_metric` results in the order of `selected`.
+
+Probes only read the graph, its prebuilt `summary` (including the successor
+index) and the window sequences; they consult no edge weights, so the soft-EM
+task-local snapshot does not matter to them. With more than one pool they run
+on `length(pools)` tasks, each with its own frontier set pool, over interleaved
+windows. Each result is stored at its own index and returned in `selected`
+order, so the caller folds them exactly as a serial loop would. An exception
+from any probe is rethrown unwrapped on the calling task, choosing the one
+from the earliest window in `selected` order that threw, as the serial loop
+would have stopped there.
+
+Each task needs its own pool: a pool reclaims all of its sets when a probe
+starts, so tasks sharing one would overwrite each other's frontiers. Shared pools
+raise an `ArgumentError`. After a probe fails, tasks skip windows after the
+earliest failing one, so the others stop allocating (for example after an
+`OutOfMemoryError`). Before rethrowing, a failure other than `OutOfMemoryError`,
+`InterruptException` or `BioSequences.EncodeError` is logged with the probe's own
+backtrace, which the rethrow on this task replaces; this log comes from the
+threaded path only, since the serial path rethrows in place with its backtrace
+intact. An `InterruptException` in any probe stops every task and is rethrown
+ahead of any other failure. A task records its failure before allocating the
+backtrace, so a second `OutOfMemoryError` while recording cannot escape the task
+and reach the caller wrapped in a `TaskFailedException`. If waiting is
+interrupted, the remaining tasks are stopped and awaited before the interrupt
+propagates, unwrapped.
+"""
+function _probe_indel_windows(
+        graph::MetaGraphsNext.MetaGraph,
+        read_sequences,
+        candidates,
+        selected::AbstractVector{Int},
+        k::Int,
+        config,
+        graph_mode::Symbol,
+        work_limit::Int,
+        summary::NamedTuple,
+        pools::AbstractVector,
+)::Vector{Tuple{Dict{Symbol, Any}, Bool}}
+    results = Vector{Tuple{Dict{Symbol, Any}, Bool}}(undef, length(selected))
+    probe_one(position, pool) = begin
+        # `local`: each task must bind its own window, never a function-level one.
+        local read_index, window = candidates[selected[position]]
+        results[position] = _probe_indel_window_metric(
+            graph, read_sequences[read_index], window, k, config, graph_mode,
+            work_limit, summary; frontier_pool = pool)
+        nothing
+    end
+    n_tasks = min(length(pools), length(selected))
+    if n_tasks <= 1
+        for position in eachindex(selected)
+            probe_one(position, first(pools))
+        end
+        return results
+    end
+    task_pools = view(pools, 1:n_tasks)
+    # `unique(f, itr)` is in Base on Julia 1.10; `allunique(f, itr)` is not.
+    n_distinct_pools = length(unique(objectid, task_pools))
+    n_distinct_pools == n_tasks || throw(ArgumentError(
+        "_probe_indel_windows needs a distinct frontier set pool per task; " *
+        "$(n_tasks) tasks were given $(n_distinct_pools) distinct pools"))
+    failures = Vector{Any}(nothing, length(selected))
+    # Lowest position that has failed so far. Tasks skip positions above it, so
+    # after a failure the other tasks stop allocating; positions below it still
+    # run, because an earlier window in another task may also fail, and the
+    # earliest failure is the one the serial loop would have stopped at.
+    first_failure = Threads.Atomic{Int}(typemax(Int))
+    tasks = map(1:n_tasks) do task_index
+        Threads.@spawn begin
+            pool = task_pools[task_index]
+            for position in task_index:n_tasks:length(selected)
+                position > first_failure[] && break
+                try
+                    probe_one(position, pool)
+                catch exception
+                    # Record before allocating: the slot already exists, so
+                    # storing the exception needs no memory. An interrupt stops
+                    # every task. Then try to attach the backtrace, which
+                    # allocates and may fail when memory is exhausted.
+                    Threads.atomic_min!(first_failure,
+                        exception isa InterruptException ? 0 : position)
+                    failures[position] = exception
+                    try
+                        failures[position] = (exception, catch_backtrace())
+                    catch
+                    end
+                    break
+                end
+            end
+        end
+    end
+    try
+        foreach(wait, tasks)
+    catch interruption
+        # Interrupted while waiting (or, unexpectedly, a task failed outside its
+        # own handler): stop the remaining probes and wait for every task, so none
+        # keeps writing into `results` or a pool after this returns. A second
+        # error while waiting must not replace the first.
+        Threads.atomic_min!(first_failure, 0)
+        for task in tasks
+            try
+                wait(task)
+            catch
+            end
+        end
+        interruption isa TaskFailedException &&
+            throw(interruption.task.exception)
+        rethrow()
+    end
+    chosen = _indel_probe_failure_to_throw(failures)
+    chosen === nothing && return results
+    position, exception, backtrace = chosen
+    # Recovery code dispatches on these types, so they pass through bare and
+    # unlogged. Others are logged with the probe's own backtrace first.
+    if !(exception isa OutOfMemoryError || exception isa InterruptException ||
+         exception isa BioSequences.EncodeError)
+        # Distinct names: a function-level `read_index`/`window` would be
+        # captured by `probe_one` and shared across tasks.
+        failed_read_index, failed_window = candidates[selected[position]]
+        logged = backtrace === nothing ? exception : (exception, backtrace)
+        @error "Indel frontier probe failed" read_index=failed_read_index window=failed_window exception=logged
+    end
+    throw(exception)
+end
+
+"""
+    _indel_probe_failure_to_throw(failures) -> Union{Nothing, Tuple}
+
+Pick the probe failure `_probe_indel_windows` rethrows from the per-position
+records (`nothing`, a bare exception, or `(exception, backtrace)`): an
+`InterruptException` at any position first, otherwise the earliest failure.
+Returns `(position, exception, backtrace_or_nothing)`, or `nothing` when no
+probe failed.
+"""
+function _indel_probe_failure_to_throw(failures::AbstractVector)
+    unpack(failure) = failure isa Tuple ? failure : (failure, nothing)
+    interrupted = findfirst(
+        failure -> failure !== nothing &&
+                   first(unpack(failure)) isa InterruptException,
+        failures)
+    position = interrupted === nothing ?
+               findfirst(!isnothing, failures) : interrupted
+    position === nothing && return nothing
+    exception, backtrace = unpack(failures[position])
+    return (position, exception, backtrace)
+end
+
 function _evaluate_indel_frontier_schedule(
         reads::Vector{<:FASTX.FASTQ.Record},
         raw_graph::MetaGraphsNext.MetaGraph,
@@ -3684,10 +3839,16 @@ function _evaluate_indel_frontier_schedule(
         prior_soft_weights::Union{
             Nothing, Mycelia.Rhizomorph.SoftEdgeWeightAccumulator} = nothing,
         memory_limit::Union{Nothing, Int} = nothing,
+        # Runs on a `_copy_graph_topology` copy that shares vertex/edge data with
+        # `raw_graph`, so it must only delete vertices and edges, never modify
+        # their data (see `clean_corrector_graph!`).
         clean_graph!::C = _clean_indel_frontier_graph!,
         weighted_graph_builder::W = build_correction_weighted_graph,
+        probe_tasks::Int = Threads.nthreads(),
         memory_preflight::Bool = true,
 )::NamedTuple where {C, W}
+    # `probe_tasks` bounds the threads the window probes use; 1 runs them
+    # serially. Results do not depend on it.
     # `memory_preflight = false` runs the probes even when no memory-fit check can
     # admit; the routing is the same (tests compare the two at one limit).
     return Mycelia.Rhizomorph._with_soft_edge_weight_scope(
@@ -3705,6 +3866,7 @@ function _evaluate_indel_frontier_schedule(
             memory_limit = memory_limit,
             clean_graph! = clean_graph!,
             weighted_graph_builder = weighted_graph_builder,
+            probe_tasks = probe_tasks,
             memory_preflight = memory_preflight,
         )
     end
@@ -3912,10 +4074,32 @@ function _indel_graph_variants_fit_memory(
         variants, measure_graph_lower_bound(raw_graph), memory_limit) && return false
     # Otherwise measure the graph.
     graph_bytes = measure_graph_bytes(raw_graph)
-    current_live_bytes = read_live_bytes()
-    current_live_bytes > memory_limit && return false
-    additional_bytes = _indel_additional_graph_bytes(graph_bytes, variants)
-    return additional_bytes <= memory_limit - current_live_bytes
+    return _indel_graph_bytes_fit(
+        graph_bytes, variants, read_live_bytes(), memory_limit)
+end
+
+"""
+    _indel_graph_bytes_fit(graph_bytes, variants, live_bytes, memory_limit) -> Bool
+
+The exact rule of `_indel_graph_variants_fit_memory`, on given readings: false
+when `live_bytes > memory_limit`, otherwise `(variants - 1) * graph_bytes <=
+memory_limit - live_bytes`, computed without overflow.
+
+`variants` counts whole-graph copies. The indel schedule asks for 4 before
+cleaning even though its cleaned copy shares vertex and edge data with the raw
+graph (`Rhizomorph._copy_graph_topology`) and so costs less than a full copy. The
+model is left conservative on purpose: lowering it would change which passes
+are admitted.
+"""
+function _indel_graph_bytes_fit(
+        graph_bytes::Int,
+        variants::Int,
+        live_bytes::Int,
+        memory_limit::Int,
+)::Bool
+    live_bytes > memory_limit && return false
+    return _indel_additional_graph_bytes(graph_bytes, variants) <=
+           memory_limit - live_bytes
 end
 
 # The live-heap reading the memory-fit rules use; tests inject their own.
@@ -4011,6 +4195,7 @@ function _evaluate_indel_frontier_schedule_impl(
         memory_limit::Union{Nothing, Int},
         clean_graph!::C,
         weighted_graph_builder::W,
+        probe_tasks::Int,
         memory_preflight::Bool,
 )::NamedTuple where {C, W}
     candidates, read_sequences = _indel_candidate_windows(
@@ -4087,21 +4272,25 @@ function _evaluate_indel_frontier_schedule_impl(
 
     config = _indel_probe_config(params, graph_mode)
     raw_summary = Mycelia._indel_frontier_graph_summary(raw_graph)
+    # One frontier set pool per probe task. Probes run on threads; their results
+    # are folded serially in candidate order (`_probe_indel_windows`). A pool
+    # keeps the largest tables it has grown, and the memory checks below read the
+    # live heap, so the raw pools are dropped once the raw probes finish and the
+    # cleaned probes get fresh pools. A fresh pool gives the same set layout as a
+    # reused one (`_IndelFrontierCellSet`), so no metric depends on this.
+    n_probe_tasks = max(1, probe_tasks)
+    frontier_pools = [Mycelia._indel_frontier_set_pool(raw_graph)
+                      for _ in 1:min(n_probe_tasks, max(1, requested))]
     raw_metrics = Dict{Symbol, Any}[]
     raw_evaluated = 0
     raw_admitted = fill(false, requested)
     raw_anchored = fill(false, requested)
+    raw_results = _probe_indel_windows(
+        raw_graph, read_sequences, candidates, collect(1:requested), k, config,
+        graph_mode, work_limit, raw_summary, frontier_pools)
+    frontier_pools = nothing
     for (candidate_index, (read_index, window)) in enumerate(candidates)
-        metric, admitted = _probe_indel_window_metric(
-            raw_graph,
-            read_sequences[read_index],
-            window,
-            k,
-            config,
-            graph_mode,
-            work_limit,
-            raw_summary,
-        )
+        metric, admitted = raw_results[candidate_index]
         metric[:read_index] = read_index
         metric[:window_start] = first(window)
         metric[:window_stop] = last(window)
@@ -4215,9 +4404,18 @@ function _evaluate_indel_frontier_schedule_impl(
     cleaned_admitted = fill(false, requested)
     cleaned_weighted_graph = nothing
     cleaning_status = :not_attempted
+    # Four whole-graph copies; conservative for a topology-only cleaned copy (see
+    # `_indel_graph_bytes_fit`).
     if _indel_graph_variants_fit_memory(raw_graph, 4, memory_limit)
         try
-            cleaned_graph = deepcopy(raw_graph)
+            # Shares vertex/edge data with raw_graph: cleaning only deletes
+            # topology, and the probes, weighted build and decode only read
+            # evidence (see `Rhizomorph._copy_graph_topology`). Soft-EM weights
+            # are keyed by edge-object identity; a shared edge gets the same
+            # registered weight from the cleaned scope as from the raw scope,
+            # since both are computed from the same accumulator, labels and
+            # evidence.
+            cleaned_graph = Mycelia.Rhizomorph._copy_graph_topology(raw_graph)
             cleanup = clean_graph!(cleaned_graph, k)
             # Scope cleaned registrations separately inside the raw-graph scope.
             # If cleaning/probing/building throws (including OOM), the nested
@@ -4227,18 +4425,19 @@ function _evaluate_indel_frontier_schedule_impl(
                 cleaned_graph, prior_soft_weights) do
                 cleaned_summary =
                     Mycelia._indel_frontier_graph_summary(cleaned_graph)
+                cleaned_selected = findall(!, raw_admitted)
+                cleaned_pools = [
+                    Mycelia._indel_frontier_set_pool(cleaned_graph)
+                    for _ in 1:min(n_probe_tasks, max(1, length(cleaned_selected)))]
+                cleaned_results = _probe_indel_windows(
+                    cleaned_graph, read_sequences, candidates, cleaned_selected,
+                    k, config, graph_mode, work_limit, cleaned_summary,
+                    cleaned_pools)
+                cleaned_position = 0
                 for (candidate_index, (read_index, window)) in enumerate(candidates)
                     raw_admitted[candidate_index] && continue
-                    metric, admitted = _probe_indel_window_metric(
-                        cleaned_graph,
-                        read_sequences[read_index],
-                        window,
-                        k,
-                        config,
-                        graph_mode,
-                        work_limit,
-                        cleaned_summary,
-                    )
+                    cleaned_position += 1
+                    metric, admitted = cleaned_results[cleaned_position]
                     metric[:read_index] = read_index
                     metric[:window_start] = first(window)
                     metric[:window_stop] = last(window)

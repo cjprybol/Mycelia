@@ -673,8 +673,9 @@ function build_qualmer_graph_doublestrand(
         count_canonical = true
     )
 
-    # Convert to doublestrand representation (replicate vertices/edges)
-    return convert_to_doublestrand(singlestrand_graph)
+    # Convert to doublestrand representation (replicate vertices/edges). The
+    # singlestrand graph is discarded, so the result may take its evidence Sets.
+    return _convert_to_doublestrand(singlestrand_graph; consume_input = true)
 end
 
 # ============================================================================
@@ -998,6 +999,59 @@ function _copy_evidence_data(
 end
 
 """
+    _move_evidence_containers(data)
+
+Like `_copy_evidence_data`, but the new data object takes `data`'s evidence
+`Set`s instead of copies of them; only the dataset and observation `Dict`s are
+new (built exactly as `_copy_evidence_data` builds them). A copied `Set` has the
+same table layout as its source, so the result iterates identically to a copy.
+`data` must not be used afterwards: later additions to the result's Sets are
+visible through it.
+"""
+function _move_evidence_containers(
+        data::T
+)::T where {T <: Union{KmerVertexData, QualmerVertexData, KmerEdgeData, QualmerEdgeData}}
+    dest = _empty_evidence_data(data)
+    for (dataset_id, observations) in data.evidence
+        observations_moved = sizehint!(empty(observations), length(observations))
+        for (obs_id, evidence_set) in observations
+            observations_moved[obs_id] = evidence_set
+        end
+        dest.evidence[dataset_id] = observations_moved
+    end
+    return dest
+end
+
+"""
+    _flipped_evidence_by_item(items, data_of) -> (entries, offsets)
+
+Strand-flipped copies of every evidence entry of `data_of(item)` for each item,
+in the same nested iteration order `convert_to_doublestrand` reads them, as
+`(dataset_id, observation_id, flipped_entry)` triples. Item `i`'s triples are
+`entries[offsets[i]:(offsets[i + 1] - 1)]`.
+"""
+function _flipped_evidence_by_item(items, data_of::F) where {F}
+    entries = nothing
+    offsets = Int[1]
+    for item in items
+        data = data_of(item)
+        if entries === nothing
+            E = eltype(valtype(valtype(typeof(data.evidence))))
+            entries = Tuple{String, String, E}[]
+        end
+        for (dataset_id, observations) in data.evidence
+            for (obs_id, evidence_set) in observations
+                for evidence in evidence_set
+                    push!(entries, (dataset_id, obs_id, flip_evidence_strand(evidence)))
+                end
+            end
+        end
+        push!(offsets, length(entries) + 1)
+    end
+    return entries, offsets
+end
+
+"""
     convert_to_doublestrand(singlestrand_graph)
 
 Convert a singlestrand graph to doublestrand representation.
@@ -1032,6 +1086,20 @@ evidence containers are copied, while the immutable evidence entries are shared.
 ```
 """
 function convert_to_doublestrand(singlestrand_graph)
+    return _convert_to_doublestrand(singlestrand_graph; consume_input = false)
+end
+
+"""
+    _convert_to_doublestrand(singlestrand_graph; consume_input) -> graph
+
+`convert_to_doublestrand`. With `consume_input = true` the result takes the
+input's evidence `Set`s instead of copies (see `_move_evidence_containers`), for
+callers that discard the singlestrand graph. Every strand-flipped entry is then
+read before any is added, because adding reverse-complement evidence writes into
+Sets the input still holds; additions happen in the same order either way, so
+the result is the same graph.
+"""
+function _convert_to_doublestrand(singlestrand_graph; consume_input::Bool)
     # Get graph type information
     if isempty(MetaGraphsNext.labels(singlestrand_graph))
         return singlestrand_graph  # Empty graph stays empty
@@ -1076,16 +1144,22 @@ function convert_to_doublestrand(singlestrand_graph)
     )
 
     # Add all forward vertices with copied evidence containers, so merging
-    # reverse-complement evidence below never mutates the input graph.
+    # reverse-complement evidence below never mutates the input graph (unless the
+    # caller consumes the input, which then shares its Sets with the result).
+    take_evidence = consume_input ? _move_evidence_containers : _copy_evidence_data
     for kmer in MetaGraphsNext.labels(singlestrand_graph)
-        doublestrand_graph[kmer] = _copy_evidence_data(singlestrand_graph[kmer])
+        doublestrand_graph[kmer] = take_evidence(singlestrand_graph[kmer])
     end
+    vertex_flips, vertex_offsets = consume_input ?
+                                   _flipped_evidence_by_item(
+        MetaGraphsNext.labels(singlestrand_graph),
+        kmer -> singlestrand_graph[kmer]) : (nothing, nothing)
 
     # Add the reverse-complement image of every vertex's evidence. Evidence is
     # read from the unmodified input graph, so each forward observation is
     # flipped exactly once. A palindromic k-mer (rc == kmer) receives its own
     # flipped evidence: it is observed on both strands, so its coverage is 2x.
-    for kmer in MetaGraphsNext.labels(singlestrand_graph)
+    for (kmer_index, kmer) in enumerate(MetaGraphsNext.labels(singlestrand_graph))
         rc_kmer = BioSequences.reverse_complement(kmer)
         vertex_data = singlestrand_graph[kmer]
 
@@ -1100,27 +1174,40 @@ function convert_to_doublestrand(singlestrand_graph)
         end
         rc_vertex_data = doublestrand_graph[rc_kmer]
 
-        for (dataset_id, observations) in vertex_data.evidence
-            for (obs_id, evidence_set) in observations
-                for evidence in evidence_set
-                    add_evidence!(rc_vertex_data, dataset_id, obs_id,
-                        flip_evidence_strand(evidence))
+        if consume_input
+            for entry_index in vertex_offsets[kmer_index]:(vertex_offsets[kmer_index + 1] - 1)
+                dataset_id, obs_id, flipped = vertex_flips[entry_index]
+                add_evidence!(rc_vertex_data, dataset_id, obs_id, flipped)
+            end
+        else
+            for (dataset_id, observations) in vertex_data.evidence
+                for (obs_id, evidence_set) in observations
+                    for evidence in evidence_set
+                        add_evidence!(rc_vertex_data, dataset_id, obs_id,
+                            flip_evidence_strand(evidence))
+                    end
                 end
             end
         end
     end
+    vertex_flips = nothing
 
     # Add all forward edges with copied evidence containers
     for (src_kmer, dst_kmer) in MetaGraphsNext.edge_labels(singlestrand_graph)
-        doublestrand_graph[src_kmer, dst_kmer] = _copy_evidence_data(
+        doublestrand_graph[src_kmer, dst_kmer] = take_evidence(
             singlestrand_graph[src_kmer, dst_kmer]
         )
     end
+    edge_flips, edge_offsets = consume_input ?
+                               _flipped_evidence_by_item(
+        MetaGraphsNext.edge_labels(singlestrand_graph),
+        edge -> singlestrand_graph[edge...]) : (nothing, nothing)
 
     # Add all reverse complement edges (with REVERSED direction), merging into
     # the existing edge when the RC edge was itself observed or is the same
     # edge (self-reverse-complement edge, dst == rc(src): weight becomes 2x).
-    for (src_kmer, dst_kmer) in MetaGraphsNext.edge_labels(singlestrand_graph)
+    for (edge_index, (src_kmer, dst_kmer)) in
+        enumerate(MetaGraphsNext.edge_labels(singlestrand_graph))
         # RC edge: reverse_complement(dst) → reverse_complement(src)
         rc_src = BioSequences.reverse_complement(dst_kmer)
         rc_dst = BioSequences.reverse_complement(src_kmer)
@@ -1137,11 +1224,18 @@ function convert_to_doublestrand(singlestrand_graph)
         end
         rc_edge_data = doublestrand_graph[rc_src, rc_dst]
 
-        for (dataset_id, observations) in edge_data.evidence
-            for (obs_id, evidence_set) in observations
-                for evidence in evidence_set
-                    add_evidence!(rc_edge_data, dataset_id, obs_id,
-                        flip_evidence_strand(evidence))
+        if consume_input
+            for entry_index in edge_offsets[edge_index]:(edge_offsets[edge_index + 1] - 1)
+                dataset_id, obs_id, flipped = edge_flips[entry_index]
+                add_evidence!(rc_edge_data, dataset_id, obs_id, flipped)
+            end
+        else
+            for (dataset_id, observations) in edge_data.evidence
+                for (obs_id, evidence_set) in observations
+                    for evidence in evidence_set
+                        add_evidence!(rc_edge_data, dataset_id, obs_id,
+                            flip_evidence_strand(evidence))
+                    end
                 end
             end
         end

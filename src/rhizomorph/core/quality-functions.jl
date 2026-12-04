@@ -224,11 +224,15 @@ function get_vertex_joint_quality(vertex_data, dataset_id::String)
 
     # Compute joint quality for each position
     joint_scores = Vector{UInt8}(undef, k)
+    # One buffer reused for every position (same contents as a fresh vector).
+    position_scores = Vector{UInt8}(undef, length(quality_vectors))
 
     for pos in 1:k
         # Decode Phred+33 bytes at this position; reject a sub-33 byte
         # rather than wrapping it into the high-confidence band.
-        position_scores = [decode_phred33_byte(obs[pos]) for obs in quality_vectors]
+        for (index, obs) in enumerate(quality_vectors)
+            position_scores[index] = decode_phred33_byte(obs[pos])
+        end
 
         # Combine (add in log space)
         joint_scores[pos] = combine_phred_scores(position_scores)
@@ -271,10 +275,15 @@ function get_vertex_mean_quality(vertex_data, dataset_id::String)
 
     k = length(quality_vectors[1])
     mean_scores = Vector{Float64}(undef, k)
+    # One buffer reused for every position. `sum` over a `Vector{Float64}` of
+    # the same length and contents gives the same result as over a fresh one.
+    phred_scores = Vector{Float64}(undef, length(quality_vectors))
 
     for pos in 1:k
         # Decode from Phred+33, compute mean
-        phred_scores = [Float64(decode_phred33_byte(obs[pos])) for obs in quality_vectors]
+        for (index, obs) in enumerate(quality_vectors)
+            phred_scores[index] = Float64(decode_phred33_byte(obs[pos]))
+        end
         mean_scores[pos] = sum(phred_scores) / length(phred_scores)
     end
 
