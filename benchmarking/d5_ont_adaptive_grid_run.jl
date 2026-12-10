@@ -341,6 +341,40 @@ end
 
 # === Cells ===
 
+"""Fraction of the SLURM allocation handed to the corrector as its budget."""
+const CORRECTOR_MEMORY_FRACTION = 0.85
+
+"""
+    corrector_memory_limit(env = ENV) -> (; bytes, source)
+
+Memory budget for the :iterative corrector, and where it came from:
+
+  * `D5_CORRECTOR_MEMORY_LIMIT_BYTES` (positive integer), source `"env"`: hosts
+    without SLURM (Lovelace) set it to their per-task share of RAM;
+  * else `SLURM_MEM_PER_NODE` (MiB, set by `sbatch --mem`) times
+    `CORRECTOR_MEMORY_FRACTION`, source `"slurm_mem_per_node"`;
+  * else `bytes = nothing`, source `"corrector_default"`: the corrector keeps its
+    built-in 32 GB budget, which gates decode regardless of the host's RAM.
+
+Every :iterative row records both values, so a gated grid shows it.
+"""
+function corrector_memory_limit(env = ENV)
+    raw = strip(get(env, "D5_CORRECTOR_MEMORY_LIMIT_BYTES", ""))
+    if !isempty(raw)
+        bytes = tryparse(Int, raw)
+        (bytes === nothing || bytes <= 0) &&
+            error("D5_CORRECTOR_MEMORY_LIMIT_BYTES must be a positive integer, got " *
+                  repr(raw))
+        return (; bytes, source = "env")
+    end
+    mib = tryparse(Int, strip(get(env, "SLURM_MEM_PER_NODE", "")))
+    if mib !== nothing && mib > 0
+        return (; bytes = floor(Int, mib * 1024^2 * CORRECTOR_MEMORY_FRACTION),
+            source = "slurm_mem_per_node")
+    end
+    return (; bytes = nothing, source = "corrector_default")
+end
+
 """Assemble at `k`, score with QUAST, and classify censoring. Returns a row."""
 function assemble_cell(cell, k::Int, records, ref, cell_dir, context; phase::Symbol,
         row_kwargs...)
@@ -350,13 +384,17 @@ function assemble_cell(cell, k::Int, records, ref, cell_dir, context; phase::Sym
     mkpath(cell_dir)
     rs = D5OntAdaptiveGridDriver.read_set_of(cell)
     iterative = cell.corrector === :iterative
+    memory_budget = iterative ? corrector_memory_limit() : (; bytes = nothing,
+        source = missing)
     asm_dir = joinpath(cell_dir, "assembler")
     kwargs = (; k, corrector = cell.corrector,
         strategy = D5OntAdaptiveGridDriver.D5_STRATEGY,
         sequencing_tech = D5OntAdaptiveGridDriver.sequencing_tech_for(rs), verbose = false)
     if iterative
         mkpath(asm_dir)
-        kwargs = merge(kwargs, (; reassembly_k_policy = :fixed, output_dir = asm_dir))
+        kwargs = merge(kwargs, (; reassembly_k_policy = :fixed, output_dir = asm_dir,
+            corrector_memory_limit = memory_budget.bytes))
+        @info "corrector memory budget" bytes = memory_budget.bytes source = memory_budget.source
     end
     GC.gc()
     measured = D5OntAdaptiveGridDriver.timed_with_peak_rss(
@@ -428,6 +466,8 @@ function assemble_cell(cell, k::Int, records, ref, cell_dir, context; phase::Sym
         quast_min_contig = min_contig, metrics, nga50_status,
         corrected_survival_status = corrected_status, error_message = quast_error,
         telemetry...,
+        corrector_memory_limit_bytes = something(memory_budget.bytes, missing),
+        corrector_memory_limit_source = memory_budget.source,
         wall_seconds = round(measured.wall_seconds; digits = 3),
         peak_rss_bytes = measured.peak_rss_bytes, peak_rss_method = measured.method,
         row_kwargs...)
@@ -721,6 +761,8 @@ function reuse_row(root, cell, plan, context, row_kwargs)
         # Checkpoints written before these columns existed give missing.
         (key => get(src, String(key), missing)
          for key in D5OntAdaptiveGridDriver.CORRECTOR_TELEMETRY_KEYS)...,
+        corrector_memory_limit_bytes = get(src, "corrector_memory_limit_bytes", missing),
+        corrector_memory_limit_source = get(src, "corrector_memory_limit_source", missing),
         wall_seconds = src["wall_seconds"], peak_rss_bytes = src["peak_rss_bytes"],
         peak_rss_method = src["peak_rss_method"], row_kwargs...)
 end

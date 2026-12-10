@@ -497,6 +497,15 @@ struct AssemblyConfig
     # registered D5 comparator rungs would no longer be fixed.
     reassembly_k_policy::Symbol
 
+    # Memory budget, in bytes, handed to the :iterative corrector as its
+    # `memory_limit` (td-yddpr.5). The corrector refuses a decode, and stops its
+    # k-ladder, when its graph estimate does not fit this budget. `nothing`
+    # (default) keeps the corrector's own default (32 GB) byte-for-byte. Set it
+    # from the job's real allocation: under the default, a host with far more
+    # memory still gates decode at 32 GB (measured on D5 T4 100x: every pass of
+    # every cell skipped decode on a 2 TB host).
+    corrector_memory_limit::Union{Nothing, Int}
+
     # Constructor with validation
     function AssemblyConfig(;
             k::Union{Int, Nothing} = nothing,
@@ -528,7 +537,8 @@ struct AssemblyConfig
             olc_options::NamedTuple = (;),
             traversal_weighting::Symbol = :evidence,
             traversal_min_quality::Float64 = 60.0,
-            reassembly_k_policy::Symbol = :connectivity
+            reassembly_k_policy::Symbol = :connectivity,
+            corrector_memory_limit::Union{Nothing, Integer} = nothing
     )
         # Sentinel `nothing` defaults let us DETECT whether the caller set
         # strategy/skip_solid explicitly (FIX 4) so we can warn on the silent
@@ -699,6 +709,14 @@ struct AssemblyConfig
             @warn "reassembly_k_policy is only used when corrector=:iterative and is " *
                   "ignored for corrector=:$(corrector)."
         end
+        if corrector_memory_limit !== nothing && corrector_memory_limit <= 0
+            error("corrector_memory_limit must be a positive number of bytes or " *
+                  "nothing, got corrector_memory_limit=$(corrector_memory_limit)")
+        end
+        if corrector_memory_limit !== nothing && corrector != :iterative
+            @warn "corrector_memory_limit is only used when corrector=:iterative and is " *
+                  "ignored for corrector=:$(corrector)."
+        end
 
         # dedup_revcomp is now wired into the qualmer arm too (td-47di): the
         # quality-aware find_contigs_next calls in _qualmer_graph_to_assembly pass
@@ -846,7 +864,8 @@ struct AssemblyConfig
             olc_options,
             traversal_weighting,
             traversal_min_quality,
-            reassembly_k_policy
+            reassembly_k_policy,
+            corrector_memory_limit === nothing ? nothing : Int(corrector_memory_limit)
         )
     end
 end
@@ -2383,8 +2402,12 @@ function _run_stage1_correction(
             nothing
         end
         substitution_error_rate = _substitution_error_rate(config.sequencing_tech)
+        # Only an explicit budget is forwarded, so the default call is unchanged.
+        corrector_memory_kwargs = config.corrector_memory_limit === nothing ? (;) :
+                                  (; memory_limit = config.corrector_memory_limit)
         result_dict = Mycelia.mycelia_iterative_assemble(
             temp_fastq;
+            corrector_memory_kwargs...,
             max_k = max_k,
             skip_solid = knobs.skip_solid,
             graph_mode = corrector_graph_mode,
@@ -2666,6 +2689,8 @@ function _assemble_with_iterative_corrector(
         assembly.assembly_stats["reassembly_k_ceiling"] = reassembly_ceiling
         assembly.assembly_stats["reassembly_k"] = reassembly_k
         assembly.assembly_stats["reassembly_k_policy"] = String(config.reassembly_k_policy)
+        # `nothing` = the corrector's built-in default budget was used.
+        assembly.assembly_stats["corrector_memory_limit"] = config.corrector_memory_limit
         # Provenance (FIX 4): stamp BOTH the caller's requested skip_solid and the
         # value the tier actually used, so the tier's silent override cannot hide.
         # `skip_solid` is retained as the EFFECTIVE value for back-compat.

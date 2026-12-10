@@ -1271,4 +1271,45 @@ Test.@testset "D5 grid runner" begin
     end
 end
 
+
+Test.@testset "D5 corrector memory budget (td-yddpr.5)" begin
+    Test.@test corrector_memory_limit(Dict{String, String}()) ==
+               (; bytes = nothing, source = "corrector_default")
+    env_budget = corrector_memory_limit(Dict("D5_CORRECTOR_MEMORY_LIMIT_BYTES" => "300000000000",
+        "SLURM_MEM_PER_NODE" => "98304"))
+    Test.@test env_budget == (; bytes = 300_000_000_000, source = "env")
+    slurm = corrector_memory_limit(Dict("SLURM_MEM_PER_NODE" => "98304"))
+    Test.@test slurm.source == "slurm_mem_per_node"
+    Test.@test slurm.bytes == floor(Int, 98304 * 1024^2 * CORRECTOR_MEMORY_FRACTION)
+    for bad in ("0", "-5", "lots", "1.5e11")
+        msg = try
+            corrector_memory_limit(Dict("D5_CORRECTOR_MEMORY_LIMIT_BYTES" => bad))
+            nothing
+        catch e
+            sprint(showerror, e)
+        end
+        Test.@test msg !== nothing &&
+                   occursin("D5_CORRECTOR_MEMORY_LIMIT_BYTES must be a positive integer", msg)
+    end
+    # A malformed SLURM value falls through to the corrector default, recorded as such.
+    Test.@test corrector_memory_limit(Dict("SLURM_MEM_PER_NODE" => "96G")).source ==
+               "corrector_default"
+
+    for column in ("corrector_memory_limit_bytes", "corrector_memory_limit_source")
+        Test.@test column in D5OntAdaptiveGridDriver.cell_row_columns()
+    end
+    mktempdir() do root
+        adaptive = first(filter(c -> c.technology === :ont,
+            D5OntAdaptiveGridDriver.phase_b_cells()))
+        source_cell = merge(adaptive, (; k_policy = 21))
+        save_row(root,
+            row_for(source_cell; corrector_memory_limit_bytes = 300_000_000_000,
+                corrector_memory_limit_source = "env"))
+        plan = (; k_star = 21, reuse_cell_id = D5OntAdaptiveGridDriver.cell_id(source_cell))
+        reused = reuse_row(root, adaptive, plan, CTX, (; tau = 0.8, tau_hat = 0.6))
+        Test.@test reused.corrector_memory_limit_bytes == 300_000_000_000
+        Test.@test reused.corrector_memory_limit_source == "env"
+    end
+end
+
 end # module
