@@ -345,47 +345,104 @@ end
 const CORRECTOR_MEMORY_FRACTION = 0.85
 
 """
-    corrector_memory_limit(env = ENV) -> (; bytes, source)
+    corrector_memory_limit(env = ENV; total_memory) -> (; bytes, source)
 
-Memory budget for the :iterative corrector, and where it came from:
+Memory budget for the :iterative corrector, and where it came from, first match:
 
-  * `D5_CORRECTOR_MEMORY_LIMIT_BYTES` (positive integer), source `"env"`: hosts
-    without SLURM (Lovelace) set it to their per-task share of RAM;
-  * else `SLURM_MEM_PER_NODE` (MiB, set by `sbatch --mem`) times
-    `CORRECTOR_MEMORY_FRACTION`, source `"slurm_mem_per_node"`;
-  * else `bytes = nothing`, source `"corrector_default"`: the corrector keeps its
-    built-in 32 GB budget, which gates decode regardless of the host's RAM.
+  * `D5_CORRECTOR_MEMORY_LIMIT_BYTES`: a positive integer (source `"env"`; hosts
+    without SLURM, such as Lovelace, set their per-task share of RAM), or the word
+    `default` to accept the corrector's built-in 32 GB budget on purpose (source
+    `"explicit_default"`);
+  * `SLURM_MEM_PER_NODE` (MiB, `sbatch --mem`) times `CORRECTOR_MEMORY_FRACTION`
+    (source `"slurm_mem_per_node"`); `--mem=0` (the whole node) uses
+    `total_memory` instead (source `"slurm_whole_node"`);
+  * `SLURM_MEM_PER_CPU` times `SLURM_CPUS_ON_NODE` times the fraction (source
+    `"slurm_mem_per_cpu"`);
+  * otherwise `bytes = nothing`, source `"corrector_default"`.
 
-Every :iterative row records both values, so a gated grid shows it.
+A SLURM memory variable that is present but not a non-negative integer is an
+error, not a fallback. The fraction leaves room for what the corrector's estimate
+does not see (non-graph heap, freed pages, a tmpfs temp root on Perlmutter); it
+is not yet validated against measured peaks, so an out-of-memory kill under a
+budget means the fraction is too high.
 """
-function corrector_memory_limit(env = ENV)
+function corrector_memory_limit(env = ENV; total_memory::Integer = Int(Sys.total_memory()))
     raw = strip(get(env, "D5_CORRECTOR_MEMORY_LIMIT_BYTES", ""))
     if !isempty(raw)
+        raw == "default" && return (; bytes = nothing, source = "explicit_default")
         bytes = tryparse(Int, raw)
         (bytes === nothing || bytes <= 0) &&
-            error("D5_CORRECTOR_MEMORY_LIMIT_BYTES must be a positive integer, got " *
-                  repr(raw))
+            error("D5_CORRECTOR_MEMORY_LIMIT_BYTES must be a positive integer or " *
+                  "`default`, got " * repr(raw))
         return (; bytes, source = "env")
     end
-    mib = tryparse(Int, strip(get(env, "SLURM_MEM_PER_NODE", "")))
-    if mib !== nothing && mib > 0
-        return (; bytes = floor(Int, mib * 1024^2 * CORRECTOR_MEMORY_FRACTION),
-            source = "slurm_mem_per_node")
+    function slurm_count(name)
+        value = strip(get(env, name, ""))
+        isempty(value) && return nothing
+        n = tryparse(Int, value)
+        (n === nothing || n < 0) &&
+            error("$(name)=$(repr(value)) is not a non-negative integer, so the " *
+                  "corrector memory budget cannot be sized from it")
+        return n
+    end
+    share(bytes) = floor(Int, bytes * CORRECTOR_MEMORY_FRACTION)
+    per_node = slurm_count("SLURM_MEM_PER_NODE")
+    if per_node !== nothing
+        per_node == 0 && return (; bytes = share(total_memory), source = "slurm_whole_node")
+        return (; bytes = share(per_node * 1024^2), source = "slurm_mem_per_node")
+    end
+    per_cpu = slurm_count("SLURM_MEM_PER_CPU")
+    if per_cpu !== nothing
+        cpus = slurm_count("SLURM_CPUS_ON_NODE")
+        (cpus === nothing || cpus == 0) &&
+            error("SLURM_MEM_PER_CPU is set but SLURM_CPUS_ON_NODE is not a positive " *
+                  "integer, so the corrector memory budget cannot be sized")
+        per_cpu == 0 && return (; bytes = share(total_memory), source = "slurm_whole_node")
+        return (; bytes = share(per_cpu * cpus * 1024^2), source = "slurm_mem_per_cpu")
     end
     return (; bytes = nothing, source = "corrector_default")
 end
 
+"""
+    resolve_corrector_budget(toy; env = ENV, total_memory) -> (; bytes, source)
+
+The budget for this task, resolved ONCE before any read set is touched, so a bad
+value fails the task (exit 1) instead of becoming one error row per cell. A full
+grid refuses to fall back to the corrector's 32 GB default, which gates decode
+whatever the host has; `D5_CORRECTOR_MEMORY_LIMIT_BYTES=default` accepts it on
+purpose. The toy (sized for a laptop) only warns.
+"""
+function resolve_corrector_budget(toy::Bool; env = ENV,
+        total_memory::Integer = Int(Sys.total_memory()))
+    budget = corrector_memory_limit(env; total_memory)
+    if budget.source == "corrector_default"
+        msg = "no corrector memory budget: set D5_CORRECTOR_MEMORY_LIMIT_BYTES " *
+              "(bytes, or `default` to accept the corrector's 32 GB budget) or run " *
+              "under sbatch --mem. Under the 32 GB default the corrector gates decode " *
+              "whatever the host's memory."
+        toy || error(msg)
+        @warn msg
+    end
+    @info "corrector memory budget" bytes = budget.bytes source = budget.source
+    return budget
+end
+
+"""Budget columns for `cell`'s row: set for :iterative cells, absent otherwise."""
+function budget_row_fields(cell, budget)
+    cell.corrector === :iterative || return (;)
+    return (; corrector_memory_limit_bytes = something(budget.bytes, missing),
+        corrector_memory_limit_source = budget.source)
+end
+
 """Assemble at `k`, score with QUAST, and classify censoring. Returns a row."""
 function assemble_cell(cell, k::Int, records, ref, cell_dir, context; phase::Symbol,
-        row_kwargs...)
+        memory_budget, row_kwargs...)
     D5OntAdaptiveGridDriver.assembler_accepts_k(k) ||
         return D5OntAdaptiveGridDriver.infeasible_row(cell, context; phase,
             k_selected = k, row_kwargs...)
     mkpath(cell_dir)
     rs = D5OntAdaptiveGridDriver.read_set_of(cell)
     iterative = cell.corrector === :iterative
-    memory_budget = iterative ? corrector_memory_limit() : (; bytes = nothing,
-        source = missing)
     asm_dir = joinpath(cell_dir, "assembler")
     kwargs = (; k, corrector = cell.corrector,
         strategy = D5OntAdaptiveGridDriver.D5_STRATEGY,
@@ -394,7 +451,6 @@ function assemble_cell(cell, k::Int, records, ref, cell_dir, context; phase::Sym
         mkpath(asm_dir)
         kwargs = merge(kwargs, (; reassembly_k_policy = :fixed, output_dir = asm_dir,
             corrector_memory_limit = memory_budget.bytes))
-        @info "corrector memory budget" bytes = memory_budget.bytes source = memory_budget.source
     end
     GC.gc()
     measured = D5OntAdaptiveGridDriver.timed_with_peak_rss(
@@ -406,6 +462,12 @@ function assemble_cell(cell, k::Int, records, ref, cell_dir, context; phase::Sym
         reassembly_k == k ||
             error("reassembly_k=$(reassembly_k) != requested k=$(k) under " *
                   "reassembly_k_policy=:fixed; the comparator rung is not fixed")
+        # The row records the budget the assembler reports it used, never only the
+        # one this runner meant to send.
+        used = result.assembly_stats["corrector_memory_limit"]
+        isequal(used, memory_budget.bytes) ||
+            error("assembler used corrector_memory_limit=$(repr(used)), but the runner " *
+                  "resolved $(repr(memory_budget.bytes)) ($(memory_budget.source))")
     end
     # Errors when the assembler stops reporting a key, rather than recording NA.
     telemetry = iterative ?
@@ -466,8 +528,7 @@ function assemble_cell(cell, k::Int, records, ref, cell_dir, context; phase::Sym
         quast_min_contig = min_contig, metrics, nga50_status,
         corrected_survival_status = corrected_status, error_message = quast_error,
         telemetry...,
-        corrector_memory_limit_bytes = something(memory_budget.bytes, missing),
-        corrector_memory_limit_source = memory_budget.source,
+        budget_row_fields(cell, memory_budget)...,
         wall_seconds = round(measured.wall_seconds; digits = 3),
         peak_rss_bytes = measured.peak_rss_bytes, peak_rss_method = measured.method,
         row_kwargs...)
@@ -596,10 +657,11 @@ Phase A runs as two kinds of array task:
 function run_phase_a(cli, root)
     cli.read_set_index === nothing && cli.cell_index === nothing &&
         error("--phase A requires --read-set-index or --cell-index (one task each)")
+    budget = resolve_corrector_budget(cli.toy)
     base = run_context_base()
     check_run_manifest!(root, git_state(base);
         allow_mismatch = cli.allow_sha_mismatch, toy = cli.toy)
-    cli.cell_index === nothing || return [run_cell_task(cli, root, base)]
+    cli.cell_index === nothing || return [run_cell_task(cli, root, base, budget)]
     statuses = String[]
     for rs in read_sets_for(cli)
         println("=== read set $(D5OntAdaptiveGridDriver.read_set_id(rs)) ===")
@@ -612,16 +674,17 @@ function run_phase_a(cli, root)
             println("  deferred  $(D5OntAdaptiveGridDriver.cell_id(c)): cell task")
         end
         for cell in cells
-            push!(statuses, run_phase_a_cell(root, cell, prepared, ref, context))
+            push!(statuses, run_phase_a_cell(root, cell, prepared, ref, context, budget))
         end
     end
     return statuses
 end
 
-function run_phase_a_cell(root, cell, prepared, ref, context)
-    run_or_resume(root, cell, context; phase = :A) do cell_dir
+function run_phase_a_cell(root, cell, prepared, ref, context, budget)
+    run_or_resume(root, cell, context; phase = :A,
+        error_kwargs = budget_row_fields(cell, budget)) do cell_dir
         assemble_cell(cell, Int(cell.k_policy), prepared.records, ref, cell_dir,
-            context; phase = :A)
+            context; phase = :A, memory_budget = budget)
     end
 end
 
@@ -638,7 +701,7 @@ Run one cell task. Refuses (exit 1, no checkpoint written) when the cell's read
 set is not prepared, so the cell stays `absent` in a merge instead of becoming
 an error row.
 """
-function run_cell_task(cli, root, base)
+function run_cell_task(cli, root, base, budget)
     cell = select_cell(cli)
     rs = D5OntAdaptiveGridDriver.read_set_of(cell)
     rs_id = D5OntAdaptiveGridDriver.read_set_id(rs)
@@ -652,7 +715,8 @@ function run_cell_task(cli, root, base)
               "$(cli.cell_index).")
     end
     ref = prepare_reference(rs.organism, joinpath(root, "refs"))
-    return run_phase_a_cell(root, cell, prepared, ref, cell_context(prepared.meta, base))
+    return run_phase_a_cell(root, cell, prepared, ref, cell_context(prepared.meta, base),
+        budget)
 end
 
 """
@@ -676,6 +740,7 @@ function phase_b_stale(cli)
 end
 
 function run_phase_b(cli, root)
+    budget = resolve_corrector_budget(cli.toy)
     base = run_context_base()
     check_run_manifest!(root, git_state(base);
         allow_mismatch = cli.allow_sha_mismatch, toy = cli.toy)
@@ -707,7 +772,8 @@ function run_phase_b(cli, root)
             push!(statuses,
                 run_or_resume(root, cell, context; phase = :B,
                     stale = phase_b_stale(cli), replan = cli.replan,
-                    error_kwargs = merge(row_kwargs, (; k_selected = k_sel))) do cell_dir
+                    error_kwargs = merge(row_kwargs, (; k_selected = k_sel),
+                        budget_row_fields(cell, budget))) do cell_dir
                     if action === :no_feasible_k
                         D5OntAdaptiveGridDriver.cell_row(cell, context; phase = :B,
                             status = D5OntAdaptiveGridDriver.STATUS_NO_FEASIBLE_K,
@@ -720,7 +786,7 @@ function run_phase_b(cli, root)
                         reuse_row(root, cell, plan, context, row_kwargs)
                     else
                         assemble_cell(cell, plan.k_star, records, ref, cell_dir, context;
-                            phase = :B, row_kwargs...)
+                            phase = :B, memory_budget = budget, row_kwargs...)
                     end
                 end)
         end
@@ -856,7 +922,7 @@ differently (see `merge_verdict`):
 Corrected-survival diagnostic failures are reported but are not problems
 (the diagnostic never feeds k*).
 """
-function merge_problems(rows; n_unreadable_entries::Int = 0)
+function merge_problems(rows; n_unreadable_entries::Int = 0, check_budget::Bool = false)
     status(r) = get(r, "status", missing)
     count_status(s) = count(r -> isequal(status(r), s), rows)
     measured_rows = [r
@@ -874,7 +940,16 @@ function merge_problems(rows; n_unreadable_entries::Int = 0)
         count_status(D5OntAdaptiveGridDriver.STATUS_UNREADABLE))
     corrected(s) = count(r -> isequal(get(r, "corrected_survival_status", missing), s),
         rows)
-    return (; n_absent, n_unreadable, n_retry,
+    # :iterative rows that ran on the corrector's built-in 32 GB budget (or predate
+    # the budget columns): decode was gated whatever the host had. Full grid only.
+    # `isequal`, not `in`: `in` compares with `==`, which is `missing` for a
+    # missing source and would make the `&&` chain throw.
+    default_budget(r) = isequal(get(r, "corrector", missing), "iterative") &&
+                        isequal(get(r, "status", missing), D5OntAdaptiveGridDriver.STATUS_OK) &&
+                        any(s -> isequal(get(r, "corrector_memory_limit_source", missing), s),
+        (missing, "corrector_default", "explicit_default"))
+    n_default_budget = check_budget ? count(default_budget, measured_rows) : 0
+    return (; n_absent, n_unreadable, n_retry, n_default_budget,
         n_incomplete = n_absent + n_unreadable + n_retry,
         tau_pairs = [[t, th] for (t, th) in tau_pairs],
         n_tau_conflicts = max(0, length(tau_pairs) - 1),
@@ -898,7 +973,8 @@ flag waives exactly one class, so accepting one never silently accepts another:
 
 Returns `(; blocking, waived, blocking_reasons, waived_reasons)`.
 """
-function merge_verdict(p; allow_incomplete::Bool, allow_mixed_code::Bool)
+function merge_verdict(p; allow_incomplete::Bool, allow_mixed_code::Bool,
+        allow_default_budget::Bool = false)
     blocking = 0
     waived = 0
     blocking_reasons = String[]
@@ -919,6 +995,9 @@ function merge_verdict(p; allow_incomplete::Bool, allow_mixed_code::Bool)
     record(p.n_sha_conflicts + p.n_dirty_rows,
         "mixed code versions ($(length(p.shas)) SHA(s), $(p.n_dirty_rows) row(s) " *
         "from an unclean tree)", allow_mixed_code)
+    record(get(p, :n_default_budget, 0),
+        "$(get(p, :n_default_budget, 0)) :iterative row(s) ran without a corrector " *
+        "memory budget (the corrector's 32 GB default gates decode)", allow_default_budget)
     record(p.n_tau_conflicts,
         "Phase B rows from $(length(p.tau_pairs)) different (tau, tau_hat) pairs " *
         "$(p.tau_pairs); never waivable", false)
@@ -937,21 +1016,24 @@ function run_merge(cli, root)
     publish_tsv(joinpath(root, "illumina_none_optimum.tsv"), illumina_optimum(cells))
     publish_tsv(joinpath(root, "replicate_evaluability.tsv"), replicate_evaluability(cells))
 
-    p = merge_problems(collected.rows; n_unreadable_entries = length(collected.unreadable))
-    v = merge_verdict(p; cli.allow_incomplete, cli.allow_mixed_code)
+    p = merge_problems(collected.rows; n_unreadable_entries = length(collected.unreadable),
+        check_budget = !cli.toy)
+    v = merge_verdict(p; cli.allow_incomplete, cli.allow_mixed_code,
+        cli.allow_default_budget)
     D5OntAdaptiveGridDriver.save_json_atomically(joinpath(root, "merge_provenance.json"),
         Dict{String, Any}("generated" => string(Dates.now()),
             "mycelia_git_sha" => base.mycelia_git_sha, "git_dirty" => base.git_dirty,
             "host" => base.host, "tool_versions" => tool_versions(),
             "overrides" => Dict("allow_sha_mismatch" => cli.allow_sha_mismatch,
                 "allow_mixed_code" => cli.allow_mixed_code,
-                "allow_incomplete" => cli.allow_incomplete),
+                "allow_incomplete" => cli.allow_incomplete,
+                "allow_default_budget" => cli.allow_default_budget),
             "n_rows" => DataFrames.nrow(cells),
             "n_expected" => length(expected_cells(cli.toy, collected.has_b)),
             "n_absent" => p.n_absent, "n_unreadable" => p.n_unreadable,
             "unreadable_checkpoints" => collected.unreadable, "n_retryable" => p.n_retry,
             "phase_b_tau_pairs" => p.tau_pairs, "row_mycelia_shas" => p.shas,
-            "n_dirty_rows" => p.n_dirty_rows,
+            "n_dirty_rows" => p.n_dirty_rows, "n_default_budget" => p.n_default_budget,
             "n_corrected_survival_failed" => p.n_corrected_survival_failed,
             "n_corrected_survival_unavailable" => p.n_corrected_survival_unavailable,
             "blocking_problems" => v.blocking, "waived_problems" => v.waived,

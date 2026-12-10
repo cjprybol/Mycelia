@@ -182,7 +182,7 @@ Test.@testset "Rhizomorph Re-assembly K Selection" begin
         cfg = Mycelia.Rhizomorph.AssemblyConfig(; k = 21, corrector = :iterative,
             corrector_memory_limit = Int32(5_000))
         Test.@test cfg.corrector_memory_limit === 5_000
-        for bad in (0, -1)
+        for bad in (0, -1, true, typemax(UInt64))
             err = try
                 Mycelia.Rhizomorph.AssemblyConfig(; k = 21, corrector = :iterative,
                     corrector_memory_limit = bad)
@@ -198,8 +198,9 @@ Test.@testset "Rhizomorph Re-assembly K Selection" begin
             k = 21, corrector_memory_limit = 10^9)
 
         # Forwarding: the default budget runs the ladder; a 1-byte budget fits no
-        # graph, so the corrector stops before its first pass. Only a forwarded
-        # budget can produce that difference.
+        # graph, so the corrector stops (with a warning) before its first pass and
+        # refuses to return an uncorrected result. Only a forwarded budget can
+        # produce that difference.
         thin = _rk_n10[1:max(1, length(_rk_n10) ÷ 3)]
         recs = [FASTX.FASTQ.Record("m$i", s, repeat("5", length(s)))
                 for (i, s) in enumerate(thin)]
@@ -208,10 +209,24 @@ Test.@testset "Rhizomorph Re-assembly K Selection" begin
         default_asm = Mycelia.Rhizomorph.assemble_genome(recs; common...)
         Test.@test default_asm.assembly_stats["corrector_memory_limit"] === nothing
         Test.@test length(default_asm.assembly_stats["decode_fraction_per_pass"]) >= 1
-        starved = Mycelia.Rhizomorph.assemble_genome(recs; common...,
-            corrector_memory_limit = 1)
-        Test.@test starved.assembly_stats["corrector_memory_limit"] == 1
-        Test.@test isempty(starved.assembly_stats["decode_fraction_per_pass"])
+        # The call throws, so its logs are captured with a TestLogger (`@test_logs`
+        # never checks logs when the expression throws).
+        logger = Test.TestLogger()
+        starved = Base.CoreLogging.with_logger(logger) do
+            try
+                Mycelia.Rhizomorph.assemble_genome(recs; common...,
+                    corrector_memory_limit = 1)
+                nothing
+            catch e
+                sprint(showerror, e)
+            end
+        end
+        Test.@test starved !== nothing
+        Test.@test occursin("no correction pass completed at k=", starved)
+        Test.@test occursin("memory limit", starved)
+        Test.@test any(r -> r.level == Base.CoreLogging.Warn &&
+                                occursin("memory limit stopped the k-ladder", string(r.message)),
+            logger.logs)
     end
 
     Test.@testset "genome-size-aware uniqueness floor (td-jt7r)" begin

@@ -709,9 +709,12 @@ struct AssemblyConfig
             @warn "reassembly_k_policy is only used when corrector=:iterative and is " *
                   "ignored for corrector=:$(corrector)."
         end
-        if corrector_memory_limit !== nothing && corrector_memory_limit <= 0
-            error("corrector_memory_limit must be a positive number of bytes or " *
-                  "nothing, got corrector_memory_limit=$(corrector_memory_limit)")
+        if corrector_memory_limit !== nothing &&
+           (corrector_memory_limit isa Bool || corrector_memory_limit <= 0 ||
+            corrector_memory_limit > typemax(Int))
+            error("corrector_memory_limit must be a positive number of bytes (at most " *
+                  "typemax(Int)) or nothing, got " *
+                  "corrector_memory_limit=$(repr(corrector_memory_limit))")
         end
         if corrector_memory_limit !== nothing && corrector != :iterative
             @warn "corrector_memory_limit is only used when corrector=:iterative and is " *

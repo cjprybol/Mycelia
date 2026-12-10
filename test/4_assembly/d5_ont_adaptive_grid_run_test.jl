@@ -43,6 +43,152 @@ function save_row(root, row)
         D5OntAdaptiveGridDriver.row_to_json(row))
 end
 
+Test.@testset "D5 corrector memory budget (td-yddpr.5)" begin
+    err(f) = try
+        f()
+        nothing
+    catch e
+        sprint(showerror, e)
+    end
+    TOTAL = 2_000 * 1024^3
+    budget(env) = corrector_memory_limit(env; total_memory = TOTAL)
+    share(bytes) = floor(Int, bytes * CORRECTOR_MEMORY_FRACTION)
+
+    Test.@testset "sources, in precedence order" begin
+        Test.@test budget(Dict{String, String}()) ==
+                   (; bytes = nothing, source = "corrector_default")
+        Test.@test budget(Dict("D5_CORRECTOR_MEMORY_LIMIT_BYTES" => " 300000000000 ",
+            "SLURM_MEM_PER_NODE" => "98304")) == (; bytes = 300_000_000_000, source = "env")
+        Test.@test budget(Dict("D5_CORRECTOR_MEMORY_LIMIT_BYTES" => "default")) ==
+                   (; bytes = nothing, source = "explicit_default")
+        Test.@test budget(Dict("SLURM_MEM_PER_NODE" => "98304")) ==
+                   (; bytes = share(98304 * 1024^2), source = "slurm_mem_per_node")
+        # --mem=0 is the whole node, never "no budget".
+        Test.@test budget(Dict("SLURM_MEM_PER_NODE" => "0")) ==
+                   (; bytes = share(TOTAL), source = "slurm_whole_node")
+        Test.@test budget(Dict("SLURM_MEM_PER_CPU" => "4000", "SLURM_CPUS_ON_NODE" => "8")) ==
+                   (; bytes = share(4000 * 8 * 1024^2), source = "slurm_mem_per_cpu")
+        # An empty variable is unset.
+        Test.@test budget(Dict("D5_CORRECTOR_MEMORY_LIMIT_BYTES" => "",
+            "SLURM_MEM_PER_NODE" => "1024")).source == "slurm_mem_per_node"
+    end
+
+    Test.@testset "malformed values are errors, not fallbacks" begin
+        for bad in ("0", "-5", "lots", "1.5e11")
+            msg = err(() -> budget(Dict("D5_CORRECTOR_MEMORY_LIMIT_BYTES" => bad)))
+            Test.@test msg !== nothing &&
+                       occursin("D5_CORRECTOR_MEMORY_LIMIT_BYTES must be a positive integer",
+                msg)
+        end
+        for (name, bad) in (("SLURM_MEM_PER_NODE", "96G"), ("SLURM_MEM_PER_NODE", "-1"),
+            ("SLURM_MEM_PER_CPU", "4G"))
+            msg = err(() -> budget(Dict(name => bad, "SLURM_CPUS_ON_NODE" => "4")))
+            Test.@test msg !== nothing && occursin("$(name)=", msg) &&
+                       occursin("cannot be sized", msg)
+        end
+        msg = err(() -> budget(Dict("SLURM_MEM_PER_CPU" => "4000")))
+        Test.@test msg !== nothing && occursin("SLURM_CPUS_ON_NODE", msg)
+    end
+
+    Test.@testset "a full grid refuses the 32 GB default; the toy warns" begin
+        msg = err(() -> resolve_corrector_budget(false; env = Dict{String, String}(),
+            total_memory = TOTAL))
+        Test.@test msg !== nothing && occursin("no corrector memory budget", msg)
+        toy = Test.@test_logs (:warn, r"no corrector memory budget") match_mode = :any resolve_corrector_budget(
+            true; env = Dict{String, String}(), total_memory = TOTAL)
+        Test.@test toy.source == "corrector_default"
+        # An explicit `default` is accepted on a full grid.
+        Test.@test resolve_corrector_budget(false;
+            env = Dict("D5_CORRECTOR_MEMORY_LIMIT_BYTES" => "default"),
+            total_memory = TOTAL).source == "explicit_default"
+    end
+
+    iterative_cell = first(filter(c -> c.corrector === :iterative,
+        D5OntAdaptiveGridDriver.ont_cells()))
+    none_cell = first(filter(c -> c.corrector === :none, D5OntAdaptiveGridDriver.ont_cells()))
+
+    Test.@testset "row fields: :iterative cells only" begin
+        b = (; bytes = 123_456_789, source = "env")
+        Test.@test budget_row_fields(iterative_cell, b) ==
+                   (; corrector_memory_limit_bytes = 123_456_789,
+            corrector_memory_limit_source = "env")
+        Test.@test budget_row_fields(iterative_cell, (; bytes = nothing,
+            source = "explicit_default")) ==
+                   (; corrector_memory_limit_bytes = missing,
+            corrector_memory_limit_source = "explicit_default")
+        Test.@test budget_row_fields(none_cell, b) == (;)
+        for column in ("corrector_memory_limit_bytes", "corrector_memory_limit_source")
+            Test.@test column in D5OntAdaptiveGridDriver.cell_row_columns()
+        end
+    end
+
+    Test.@testset "error rows of :iterative cells keep the budget" begin
+        mktempdir() do root
+            b = (; bytes = 123_456_789, source = "env")
+            status = run_or_resume(root, iterative_cell, CTX; phase = :A,
+                error_kwargs = budget_row_fields(iterative_cell, b)) do cell_dir
+                error("simulated corrector failure")
+            end
+            Test.@test status == D5OntAdaptiveGridDriver.STATUS_ERROR
+            row = D5OntAdaptiveGridDriver.load_row(checkpoint_path(root, iterative_cell))
+            Test.@test row["corrector_memory_limit_bytes"] == 123_456_789
+            Test.@test row["corrector_memory_limit_source"] == "env"
+        end
+    end
+
+    Test.@testset "Phase B reuse keeps the budget; legacy checkpoints give missing" begin
+        mktempdir() do root
+            adaptive = first(filter(c -> c.technology === :ont,
+                D5OntAdaptiveGridDriver.phase_b_cells()))
+            source_cell = merge(adaptive, (; k_policy = 21))
+            plan = (; k_star = 21,
+                reuse_cell_id = D5OntAdaptiveGridDriver.cell_id(source_cell))
+            save_row(root,
+                row_for(source_cell; corrector_memory_limit_bytes = 300_000_000_000,
+                    corrector_memory_limit_source = "env"))
+            reused = reuse_row(root, adaptive, plan, CTX, (; tau = 0.8, tau_hat = 0.6))
+            Test.@test reused.corrector_memory_limit_bytes == 300_000_000_000
+            Test.@test reused.corrector_memory_limit_source == "env"
+            legacy = D5OntAdaptiveGridDriver.row_to_json(row_for(source_cell))
+            delete!(legacy, "corrector_memory_limit_bytes")
+            delete!(legacy, "corrector_memory_limit_source")
+            D5OntAdaptiveGridDriver.save_json_atomically(checkpoint_path(root, source_cell),
+                legacy)
+            old = reuse_row(root, adaptive, plan, CTX, (; tau = 0.8, tau_hat = 0.6))
+            Test.@test ismissing(old.corrector_memory_limit_bytes)
+            Test.@test ismissing(old.corrector_memory_limit_source)
+        end
+    end
+
+    Test.@testset "merge blocks a full grid run on the default budget" begin
+        rows = [as_dict(row_for(iterative_cell; corrector_memory_limit_bytes = 10^11,
+                    corrector_memory_limit_source = "env")),
+            as_dict(row_for(iterative_cell; corrector_memory_limit_source = "corrector_default")),
+            as_dict(row_for(iterative_cell; corrector_memory_limit_source = "explicit_default")),
+            as_dict(row_for(iterative_cell)),  # predates the budget columns
+            as_dict(row_for(none_cell)),
+            as_dict(row_for(iterative_cell; status = "error"))]
+        Test.@test merge_problems(rows).n_default_budget == 0  # toy / default: unchecked
+        p = merge_problems(rows; check_budget = true)
+        Test.@test p.n_default_budget == 3
+        v = merge_verdict(p; allow_incomplete = true, allow_mixed_code = true)
+        Test.@test v.blocking == 3
+        Test.@test any(r -> occursin("without a corrector memory budget", r),
+            v.blocking_reasons)
+        waived = merge_verdict(p; allow_incomplete = true, allow_mixed_code = true,
+            allow_default_budget = true)
+        Test.@test waived.blocking == 0 && waived.waived >= 3
+    end
+
+    Test.@testset "--allow-default-budget parses" begin
+        cli = D5OntAdaptiveGridDriver.parse_cli(["--phase", "merge", "--output-dir", "x",
+            "--allow-default-budget"])
+        Test.@test cli.allow_default_budget
+        Test.@test !D5OntAdaptiveGridDriver.parse_cli(["--phase", "merge", "--output-dir",
+            "x"]).allow_default_budget
+    end
+end
+
 Test.@testset "D5 grid runner" begin
     cell = first(D5OntAdaptiveGridDriver.phase_a_cells())
 
@@ -257,7 +403,7 @@ Test.@testset "D5 grid runner" begin
             # (Rows built from EMPTY_CONTEXT have git_dirty = missing, i.e. not provably
             # clean; --allow-mixed-code waives exactly that. --allow-sha-mismatch is for the manifest.)
             cli = (; toy = true, allow_sha_mismatch = true, allow_mixed_code = true,
-                allow_incomplete = false)
+                allow_incomplete = false, allow_default_budget = false)
             Test.@test run_merge(cli, root) == 5
             tsv = read(joinpath(root, "d5_cells.tsv"), String)
             Test.@test count("\tabsent\t", tsv) == 4 && count("\tunreadable\t", tsv) == 1
@@ -877,7 +1023,17 @@ Test.@testset "D5 grid runner" begin
                     D5OntAdaptiveGridDriver.read_set_of(c)) ==
                      "ont__id95__cov10x__Lambda__seed42",
                 alone) - 1
-            msg = error_message(() -> phase_a(["--cell-index", string(j)], root))
+            no_budget = ("D5_CORRECTOR_MEMORY_LIMIT_BYTES" => nothing,
+                "SLURM_MEM_PER_NODE" => nothing, "SLURM_MEM_PER_CPU" => nothing)
+            # A full grid with no corrector memory budget refuses before anything else.
+            msg = withenv(no_budget...) do
+                error_message(() -> phase_a(["--cell-index", string(j)], root))
+            end
+            Test.@test msg !== nothing && occursin("no corrector memory budget", msg)
+            Test.@test !isdir(joinpath(root, "cells"))
+            msg = withenv(no_budget..., "D5_CORRECTOR_MEMORY_LIMIT_BYTES" => "default") do
+                error_message(() -> phase_a(["--cell-index", string(j)], root))
+            end
             Test.@test msg !== nothing && occursin("is not prepared", msg)
             Test.@test occursin("--read-set-index 24 --skip-iterative)", msg)
             Test.@test !occursin("--toy", msg)
@@ -1268,47 +1424,6 @@ Test.@testset "D5 grid runner" begin
                 end
             end
         end
-    end
-end
-
-
-Test.@testset "D5 corrector memory budget (td-yddpr.5)" begin
-    Test.@test corrector_memory_limit(Dict{String, String}()) ==
-               (; bytes = nothing, source = "corrector_default")
-    env_budget = corrector_memory_limit(Dict("D5_CORRECTOR_MEMORY_LIMIT_BYTES" => "300000000000",
-        "SLURM_MEM_PER_NODE" => "98304"))
-    Test.@test env_budget == (; bytes = 300_000_000_000, source = "env")
-    slurm = corrector_memory_limit(Dict("SLURM_MEM_PER_NODE" => "98304"))
-    Test.@test slurm.source == "slurm_mem_per_node"
-    Test.@test slurm.bytes == floor(Int, 98304 * 1024^2 * CORRECTOR_MEMORY_FRACTION)
-    for bad in ("0", "-5", "lots", "1.5e11")
-        msg = try
-            corrector_memory_limit(Dict("D5_CORRECTOR_MEMORY_LIMIT_BYTES" => bad))
-            nothing
-        catch e
-            sprint(showerror, e)
-        end
-        Test.@test msg !== nothing &&
-                   occursin("D5_CORRECTOR_MEMORY_LIMIT_BYTES must be a positive integer", msg)
-    end
-    # A malformed SLURM value falls through to the corrector default, recorded as such.
-    Test.@test corrector_memory_limit(Dict("SLURM_MEM_PER_NODE" => "96G")).source ==
-               "corrector_default"
-
-    for column in ("corrector_memory_limit_bytes", "corrector_memory_limit_source")
-        Test.@test column in D5OntAdaptiveGridDriver.cell_row_columns()
-    end
-    mktempdir() do root
-        adaptive = first(filter(c -> c.technology === :ont,
-            D5OntAdaptiveGridDriver.phase_b_cells()))
-        source_cell = merge(adaptive, (; k_policy = 21))
-        save_row(root,
-            row_for(source_cell; corrector_memory_limit_bytes = 300_000_000_000,
-                corrector_memory_limit_source = "env"))
-        plan = (; k_star = 21, reuse_cell_id = D5OntAdaptiveGridDriver.cell_id(source_cell))
-        reused = reuse_row(root, adaptive, plan, CTX, (; tau = 0.8, tau_hat = 0.6))
-        Test.@test reused.corrector_memory_limit_bytes == 300_000_000_000
-        Test.@test reused.corrector_memory_limit_source == "env"
     end
 end
 
