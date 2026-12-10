@@ -410,7 +410,11 @@ The budget for this task, resolved ONCE before any read set is touched, so a bad
 value fails the task (exit 1) instead of becoming one error row per cell. A full
 grid refuses to fall back to the corrector's 32 GB default, which gates decode
 whatever the host has; `D5_CORRECTOR_MEMORY_LIMIT_BYTES=default` accepts it on
-purpose. The toy (sized for a laptop) only warns.
+purpose. The toy (sized for a laptop) only warns. Accepting the default is a
+double opt-in: the merge of a full grid still blocks on those rows unless
+`--allow-default-budget` (see `merge_problems`).
+
+Only tasks that will run the corrector resolve a budget (`needs_corrector_budget`).
 """
 function resolve_corrector_budget(toy::Bool; env = ENV,
         total_memory::Integer = Int(Sys.total_memory()))
@@ -427,9 +431,31 @@ function resolve_corrector_budget(toy::Bool; env = ENV,
     return budget
 end
 
-"""Budget columns for `cell`'s row: set for :iterative cells, absent otherwise."""
+"""
+True when `cell` will run the :iterative corrector: an :iterative cell at a fixed
+k the assembler accepts. (A k it rejects becomes an infeasible row, no assembly.)
+"""
+function runs_corrector(cell)
+    cell.corrector === :iterative && cell.k_policy isa Integer &&
+        D5OntAdaptiveGridDriver.assembler_accepts_k(Int(cell.k_policy))
+end
+
+"""
+Whether this Phase A task will run the corrector, so it must resolve a budget.
+A read-set task with `--skip-iterative` runs only `:none` and infeasible cells,
+and needs none (it is the production shape on every site).
+"""
+function needs_corrector_budget(cli)
+    cli.cell_index === nothing || return runs_corrector(select_cell(cli))
+    return any(runs_corrector,
+        (c for rs in read_sets_for(cli)
+         for c in D5OntAdaptiveGridDriver.read_set_task_cells(rs; cli.toy,
+            cli.skip_iterative)))
+end
+
+"""Budget columns for `cell`'s row: set for :iterative cells with a budget, else absent."""
 function budget_row_fields(cell, budget)
-    cell.corrector === :iterative || return (;)
+    (cell.corrector === :iterative && budget !== nothing) || return (;)
     return (; corrector_memory_limit_bytes = something(budget.bytes, missing),
         corrector_memory_limit_source = budget.source)
 end
@@ -443,6 +469,10 @@ function assemble_cell(cell, k::Int, records, ref, cell_dir, context; phase::Sym
     mkpath(cell_dir)
     rs = D5OntAdaptiveGridDriver.read_set_of(cell)
     iterative = cell.corrector === :iterative
+    iterative && memory_budget === nothing &&
+        error("no corrector memory budget was resolved for :iterative cell " *
+              "$(D5OntAdaptiveGridDriver.cell_id(cell)); needs_corrector_budget and " *
+              "the cells this task runs disagree")
     asm_dir = joinpath(cell_dir, "assembler")
     kwargs = (; k, corrector = cell.corrector,
         strategy = D5OntAdaptiveGridDriver.D5_STRATEGY,
@@ -462,8 +492,10 @@ function assemble_cell(cell, k::Int, records, ref, cell_dir, context; phase::Sym
         reassembly_k == k ||
             error("reassembly_k=$(reassembly_k) != requested k=$(k) under " *
                   "reassembly_k_policy=:fixed; the comparator rung is not fixed")
-        # The row records the budget the assembler reports it used, never only the
-        # one this runner meant to send.
+        # The assembler stamps the budget from its config; this catches a budget
+        # dropped between the runner and assemble_genome. That the corrector itself
+        # receives it is pinned by the starved-run test in
+        # test/4_assembly/rhizomorph_reassembly_k_test.jl.
         used = result.assembly_stats["corrector_memory_limit"]
         isequal(used, memory_budget.bytes) ||
             error("assembler used corrector_memory_limit=$(repr(used)), but the runner " *
@@ -657,7 +689,7 @@ Phase A runs as two kinds of array task:
 function run_phase_a(cli, root)
     cli.read_set_index === nothing && cli.cell_index === nothing &&
         error("--phase A requires --read-set-index or --cell-index (one task each)")
-    budget = resolve_corrector_budget(cli.toy)
+    budget = needs_corrector_budget(cli) ? resolve_corrector_budget(cli.toy) : nothing
     base = run_context_base()
     check_run_manifest!(root, git_state(base);
         allow_mismatch = cli.allow_sha_mismatch, toy = cli.toy)
@@ -918,6 +950,10 @@ differently (see `merge_verdict`):
   * consistency: more than one (tau, tau_hat) pair among Phase B rows; more
     than one Mycelia SHA among rows; rows written from a tree that was not
     clean (`git_dirty` not `false`).
+  * budget (`check_budget = true`, full grid only): ok :iterative rows that ran
+    without a corrector memory budget (source missing, `corrector_default` or
+    `explicit_default`), so decode was gated at 32 GB. `n_default_budget` is 0
+    when unchecked.
 
 Corrected-survival diagnostic failures are reported but are not problems
 (the diagnostic never feeds k*).
@@ -969,7 +1005,9 @@ flag waives exactly one class, so accepting one never silently accepts another:
     `--allow-mixed-code` (distinct from --allow-sha-mismatch, which only lets
     THIS checkout differ from the manifest);
   * more than one (tau, tau_hat) pair: never waivable. A Phase B table is a
-    function of tau (same rule as track_a_merge_hosts.jl's consistency check).
+    function of tau (same rule as track_a_merge_hosts.jl's consistency check);
+  * :iterative rows run without a corrector memory budget (full grid):
+    `--allow-default-budget`.
 
 Returns `(; blocking, waived, blocking_reasons, waived_reasons)`.
 """
@@ -1033,7 +1071,9 @@ function run_merge(cli, root)
             "n_absent" => p.n_absent, "n_unreadable" => p.n_unreadable,
             "unreadable_checkpoints" => collected.unreadable, "n_retryable" => p.n_retry,
             "phase_b_tau_pairs" => p.tau_pairs, "row_mycelia_shas" => p.shas,
-            "n_dirty_rows" => p.n_dirty_rows, "n_default_budget" => p.n_default_budget,
+            "n_dirty_rows" => p.n_dirty_rows,
+            # null on a toy merge: the budget check did not run.
+            "n_default_budget" => cli.toy ? nothing : p.n_default_budget,
             "n_corrected_survival_failed" => p.n_corrected_survival_failed,
             "n_corrected_survival_unavailable" => p.n_corrected_survival_unavailable,
             "blocking_problems" => v.blocking, "waived_problems" => v.waived,

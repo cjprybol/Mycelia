@@ -180,6 +180,22 @@ Test.@testset "D5 corrector memory budget (td-yddpr.5)" begin
         Test.@test waived.blocking == 0 && waived.waived >= 3
     end
 
+    Test.@testset "only tasks that run the corrector need a budget" begin
+        parse(args) = D5OntAdaptiveGridDriver.parse_cli(vcat(["--phase", "A"], args))
+        # Production read-set tasks skip the :iterative cells: no budget needed.
+        Test.@test !needs_corrector_budget(parse(["--read-set-index", "66",
+            "--skip-iterative"]))
+        Test.@test !needs_corrector_budget(parse(["--read-set-index", "0",
+            "--skip-iterative", "--toy"]))
+        # A read-set task that runs its :iterative cells, and a cell task, do.
+        Test.@test needs_corrector_budget(parse(["--read-set-index", "0", "--toy"]))
+        Test.@test needs_corrector_budget(parse(["--cell-index", "2", "--toy"]))
+        Test.@test runs_corrector(iterative_cell) ==
+                   D5OntAdaptiveGridDriver.assembler_accepts_k(Int(iterative_cell.k_policy))
+        Test.@test !runs_corrector(none_cell)
+        Test.@test budget_row_fields(iterative_cell, nothing) == (;)
+    end
+
     Test.@testset "--allow-default-budget parses" begin
         cli = D5OntAdaptiveGridDriver.parse_cli(["--phase", "merge", "--output-dir", "x",
             "--allow-default-budget"])
@@ -1031,7 +1047,10 @@ Test.@testset "D5 grid runner" begin
             end
             Test.@test msg !== nothing && occursin("no corrector memory budget", msg)
             Test.@test !isdir(joinpath(root, "cells"))
-            msg = withenv(no_budget..., "D5_CORRECTOR_MEMORY_LIMIT_BYTES" => "default") do
+            # Each key once: withenv saves the prior value per pair, so a repeated
+            # key would restore `nothing` and delete a developer's own setting.
+            msg = withenv("D5_CORRECTOR_MEMORY_LIMIT_BYTES" => "default",
+                "SLURM_MEM_PER_NODE" => nothing, "SLURM_MEM_PER_CPU" => nothing) do
                 error_message(() -> phase_a(["--cell-index", string(j)], root))
             end
             Test.@test msg !== nothing && occursin("is not prepared", msg)
