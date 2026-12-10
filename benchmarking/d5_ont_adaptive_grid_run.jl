@@ -432,13 +432,12 @@ function resolve_corrector_budget(toy::Bool; env = ENV,
 end
 
 """
-True when `cell` will run the :iterative corrector: an :iterative cell at a fixed
-k the assembler accepts. (A k it rejects becomes an infeasible row, no assembly.)
+True when Phase A `cell` will run the :iterative corrector: the driver's
+`runs_alone` rule (an :iterative cell at a fixed k the assembler accepts; a k it
+rejects becomes an infeasible row, no assembly). One rule, so the cells deferred
+to cell tasks and the cells that need a budget cannot drift apart.
 """
-function runs_corrector(cell)
-    cell.corrector === :iterative && cell.k_policy isa Integer &&
-        D5OntAdaptiveGridDriver.assembler_accepts_k(Int(cell.k_policy))
-end
+runs_corrector(cell) = D5OntAdaptiveGridDriver.runs_alone(cell)
 
 """
 Whether this Phase A task will run the corrector, so it must resolve a budget.
@@ -953,7 +952,7 @@ differently (see `merge_verdict`):
   * budget (`check_budget = true`, full grid only): ok :iterative rows that ran
     without a corrector memory budget (source missing, `corrector_default` or
     `explicit_default`), so decode was gated at 32 GB. `n_default_budget` is 0
-    when unchecked.
+    when unchecked (the merge provenance then records null, not 0).
 
 Corrected-survival diagnostic failures are reported but are not problems
 (the diagnostic never feeds k*).

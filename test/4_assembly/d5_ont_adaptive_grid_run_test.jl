@@ -103,19 +103,30 @@ Test.@testset "D5 corrector memory budget (td-yddpr.5)" begin
             total_memory = TOTAL).source == "explicit_default"
     end
 
-    iterative_cell = first(filter(c -> c.corrector === :iterative,
+    # Fixed-k Phase A cells (ont_cells also holds :adaptive Phase B cells).
+    fixed_k(c) = c.k_policy isa Integer
+    iterative_cell = first(filter(
+        c -> c.corrector === :iterative && fixed_k(c) &&
+             D5OntAdaptiveGridDriver.assembler_accepts_k(c.k_policy),
         D5OntAdaptiveGridDriver.ont_cells()))
-    none_cell = first(filter(c -> c.corrector === :none, D5OntAdaptiveGridDriver.ont_cells()))
+    rejected_k_cell = first(filter(
+        c -> c.corrector === :iterative && fixed_k(c) &&
+             !D5OntAdaptiveGridDriver.assembler_accepts_k(c.k_policy),
+        D5OntAdaptiveGridDriver.ont_cells()))
+    none_cell = first(filter(c -> c.corrector === :none && fixed_k(c),
+        D5OntAdaptiveGridDriver.ont_cells()))
 
     Test.@testset "row fields: :iterative cells only" begin
         b = (; bytes = 123_456_789, source = "env")
         Test.@test budget_row_fields(iterative_cell, b) ==
                    (; corrector_memory_limit_bytes = 123_456_789,
             corrector_memory_limit_source = "env")
-        Test.@test budget_row_fields(iterative_cell, (; bytes = nothing,
-            source = "explicit_default")) ==
-                   (; corrector_memory_limit_bytes = missing,
-            corrector_memory_limit_source = "explicit_default")
+        # isequal: the expected NamedTuple holds `missing`, so `==` is missing.
+        Test.@test isequal(
+            budget_row_fields(iterative_cell, (; bytes = nothing,
+                source = "explicit_default")),
+            (; corrector_memory_limit_bytes = missing,
+                corrector_memory_limit_source = "explicit_default"))
         Test.@test budget_row_fields(none_cell, b) == (;)
         for column in ("corrector_memory_limit_bytes", "corrector_memory_limit_source")
             Test.@test column in D5OntAdaptiveGridDriver.cell_row_columns()
@@ -190,8 +201,8 @@ Test.@testset "D5 corrector memory budget (td-yddpr.5)" begin
         # A read-set task that runs its :iterative cells, and a cell task, do.
         Test.@test needs_corrector_budget(parse(["--read-set-index", "0", "--toy"]))
         Test.@test needs_corrector_budget(parse(["--cell-index", "2", "--toy"]))
-        Test.@test runs_corrector(iterative_cell) ==
-                   D5OntAdaptiveGridDriver.assembler_accepts_k(Int(iterative_cell.k_policy))
+        Test.@test runs_corrector(iterative_cell)
+        Test.@test !runs_corrector(rejected_k_cell)  # infeasible row, no assembly
         Test.@test !runs_corrector(none_cell)
         Test.@test budget_row_fields(iterative_cell, nothing) == (;)
     end
@@ -1096,7 +1107,12 @@ Test.@testset "D5 grid runner" begin
             for c in cells
                 c.corrector === :none && save_row(root, row_for(c))
             end
-            statuses = phase_a(["--read-set-index", "66", "--skip-iterative"], root)
+            # With no budget anywhere: a --skip-iterative task never runs the
+            # corrector, so it must not be refused for lacking one.
+            statuses = withenv("D5_CORRECTOR_MEMORY_LIMIT_BYTES" => nothing,
+                "SLURM_MEM_PER_NODE" => nothing, "SLURM_MEM_PER_CPU" => nothing) do
+                phase_a(["--read-set-index", "66", "--skip-iterative"], root)
+            end
             Test.@test length(statuses) == 15
             Test.@test count(==("ok"), statuses) == 7
             Test.@test count(==(D5OntAdaptiveGridDriver.STATUS_INFEASIBLE_K), statuses) == 8
