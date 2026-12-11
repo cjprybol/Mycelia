@@ -87,6 +87,11 @@ Logging.shouldlog(logger::FlushingLogger, args...) = Logging.shouldlog(logger.in
 Logging.min_enabled_level(logger::FlushingLogger) = Logging.min_enabled_level(logger.inner)
 Logging.catch_exceptions(logger::FlushingLogger) = Logging.catch_exceptions(logger.inner)
 
+"""A ConsoleLogger on `stream` that flushes `stream`: one stream, so they cannot differ."""
+function FlushingLogger(stream::IO; level::Logging.LogLevel = Logging.Info)
+    FlushingLogger(Logging.ConsoleLogger(stream, level), stream)
+end
+
 # === Provenance ===
 
 function git_provenance()
@@ -658,6 +663,8 @@ function run_or_resume(f, root, cell, context; phase::Symbol,
     end
     cell_dir = dirname(ckpt)
     isdir(cell_dir) && rm(cell_dir; recursive = true)
+    # A start line, so a long or stuck cell is named in the log while it runs.
+    say("  start  $(D5OntAdaptiveGridDriver.cell_id(cell))  $(Dates.now())")
     row = try
         f(cell_dir)
     catch e
@@ -1354,7 +1361,7 @@ function temp_root_for(cli, root::AbstractString; kwargs...)
 end
 
 if abspath(PROGRAM_FILE) == @__FILE__
-    Logging.global_logger(FlushingLogger(Logging.ConsoleLogger(stderr), stderr))
+    Logging.global_logger(FlushingLogger(stderr))
     cli = D5OntAdaptiveGridDriver.parse_cli(ARGS)
     say("=== D5 grid runner: phase $(cli.phase)$(cli.toy ? " (toy)" : "")  $(Dates.now()) ===")
     if cli.phase === :list

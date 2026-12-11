@@ -53,20 +53,29 @@ Test.@testset "D5 runner output reaches a redirected log before exit" begin
             println(io, "buffered line")
             Test.@test read(plain, String) == ""
         end
+        # Control: ConsoleLogger itself does not flush.
+        bare = joinpath(dir, "bare.txt")
+        open(bare, "w") do io
+            Logging.with_logger(Logging.ConsoleLogger(io)) do
+                @info "buffered record"
+            end
+            Test.@test read(bare, String) == ""
+        end
+        # Each check reads through a second handle while `io` is still open, and
+        # before the next write, so each flush is tested on its own.
         path = joinpath(dir, "log.txt")
         open(path, "w") do io
-            Logging.with_logger(FlushingLogger(Logging.ConsoleLogger(io), io)) do
+            Logging.with_logger(FlushingLogger(io)) do
                 @info "corrector memory budget" bytes = 300_000_000_000
             end
-            say(io, "=== cell line ===")
-            # Read through a second handle while `io` is still open.
             text = read(path, String)
             Test.@test occursin("corrector memory budget", text)
             Test.@test occursin("300000000000", text)
-            Test.@test occursin("=== cell line ===", text)
+            say(io, "=== cell line ===")
+            Test.@test occursin("=== cell line ===", read(path, String))
         end
-        # The wrapper keeps the inner logger's level filter.
-        quiet = FlushingLogger(Logging.ConsoleLogger(devnull, Logging.Warn), devnull)
+        # The level filter is kept.
+        quiet = FlushingLogger(devnull; level = Logging.Warn)
         Test.@test Logging.min_enabled_level(quiet) == Logging.Warn
     end
 end
