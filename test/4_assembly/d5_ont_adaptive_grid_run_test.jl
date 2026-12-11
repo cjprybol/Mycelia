@@ -43,6 +43,34 @@ function save_row(root, row)
         D5OntAdaptiveGridDriver.row_to_json(row))
 end
 
+Test.@testset "D5 runner output reaches a redirected log before exit" begin
+    mktempdir() do dir
+        # Control: a plain println to a file stays in Julia's buffer, which is why
+        # a long cell's log was empty. If this ever fails, Julia stopped buffering
+        # and the flushes below are no longer needed.
+        plain = joinpath(dir, "plain.txt")
+        open(plain, "w") do io
+            println(io, "buffered line")
+            Test.@test read(plain, String) == ""
+        end
+        path = joinpath(dir, "log.txt")
+        open(path, "w") do io
+            Logging.with_logger(FlushingLogger(Logging.ConsoleLogger(io), io)) do
+                @info "corrector memory budget" bytes = 300_000_000_000
+            end
+            say(io, "=== cell line ===")
+            # Read through a second handle while `io` is still open.
+            text = read(path, String)
+            Test.@test occursin("corrector memory budget", text)
+            Test.@test occursin("300000000000", text)
+            Test.@test occursin("=== cell line ===", text)
+        end
+        # The wrapper keeps the inner logger's level filter.
+        quiet = FlushingLogger(Logging.ConsoleLogger(devnull, Logging.Warn), devnull)
+        Test.@test Logging.min_enabled_level(quiet) == Logging.Warn
+    end
+end
+
 Test.@testset "D5 corrector memory budget (td-yddpr.5)" begin
     err(f) = try
         f()
