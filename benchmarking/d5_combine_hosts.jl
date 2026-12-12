@@ -11,7 +11,8 @@
 # merge_provenance.json. This tool unions those per-host tables into one grid:
 #
 #   julia --project=. benchmarking/d5_combine_hosts.jl --out <dir> \
-#       <host_root_1> <host_root_2> ... [--allow-incomplete] [--toy]
+#       <host_root_1> <host_root_2> ... [--cell-tasks-only <root>] \
+#       [--allow-incomplete] [--allow-default-budget] [--toy]
 #
 # Writes into --out (each file atomically, with the run script's own helpers):
 #   d5_cells.tsv, d5_survival.tsv, illumina_none_optimum.tsv,
@@ -33,6 +34,23 @@
 #     mixed code with --allow-mixed-code; the combined grid cannot).
 #   * Ids outside the registered grid are an error. Never waivable.
 #   * Cells absent on every host are incomplete: waivable with --allow-incomplete.
+#   * Survival: a registered read set with no survival rows on any host is
+#     incomplete (waivable with --allow-incomplete); survival for a read set that
+#     is not registered blocks, never waivable. A conflicting survival key is
+#     dropped from d5_survival.tsv (no host wins), like a collided cell.
+#   * :iterative rows that ran without a corrector memory budget (full grid):
+#     waivable only with --allow-default-budget, as in a host merge.
+#   * Every host root must have been run in the same mode (toy or full) as this
+#     combine (its run_manifest.json), and the combiner's own checkout must be
+#     clean: it recomputes the derived tables. Never waivable.
+#
+# --cell-tasks-only <root> marks a host that ran only cell tasks (the :iterative
+# cells run alone, e.g. on the large-memory host). A cell task needs its read
+# set prepared on the same root, so that host also ran the read-set tasks and
+# holds duplicates of cells and survival another host owns. From such a root the
+# combine takes ONLY rows of cells that run alone; its other rows and its
+# survival are ignored (counted in the provenance), so every cell has exactly
+# one source by rule rather than a collision.
 #
 # Exit codes: 0 ok; 3 blocked (the tables are still written, as run_merge does,
 # but must not be used as the grid result); 1 bad arguments or unreadable input.
@@ -46,14 +64,21 @@ include(joinpath(@__DIR__, "d5_ont_adaptive_grid_run.jl"))
 
 const COMBINE_USAGE = """
 usage: julia --project=. benchmarking/d5_combine_hosts.jl --out <dir> \\
-           <host_root> [<host_root> ...] [--allow-incomplete] [--toy]
+           <host_root> [<host_root> ...] [--cell-tasks-only <root>] \\
+           [--allow-incomplete] [--allow-default-budget] [--toy]
 
-  <host_root>          an output root on which `--phase merge` has run
-                       (holds d5_cells.tsv, d5_survival.tsv, merge_provenance.json)
-  --out <dir>          destination; must not be one of the host roots
-  --allow-incomplete   publish (exit 0) even when registered cells are absent,
-                       unreadable or retryable on every host
-  --toy                the host roots hold the toy grid"""
+  <host_root>               an output root on which `--phase merge` has run (holds
+                            d5_cells.tsv, d5_survival.tsv, merge_provenance.json,
+                            run_manifest.json)
+  --out <dir>               destination; must not be one of the host roots
+  --cell-tasks-only <root>  a host root that contributes only the cells run alone
+                            (:iterative cell tasks); repeatable
+  --allow-incomplete        publish (exit 0) even when registered cells are absent,
+                            unreadable or retryable on every host, or a registered
+                            read set has no survival rows
+  --allow-default-budget    publish even when :iterative rows ran without a
+                            corrector memory budget (decode gated at 32 GB)
+  --toy                     the host roots hold the toy grid"""
 
 # === Reading the per-host tables ===
 #
@@ -106,16 +131,33 @@ end
 const PROVENANCE_REQUIRED_KEYS = ("mycelia_git_sha", "git_dirty", "host",
     "unreadable_checkpoints")
 
+"""Every status a host merge can write. Anything else is input from other code."""
+const KNOWN_STATUSES = (D5OntAdaptiveGridDriver.STATUS_OK,
+    D5OntAdaptiveGridDriver.STATUS_ERROR, D5OntAdaptiveGridDriver.STATUS_QUAST_FAILED,
+    D5OntAdaptiveGridDriver.STATUS_INFEASIBLE_K, D5OntAdaptiveGridDriver.STATUS_NO_FEASIBLE_K,
+    D5OntAdaptiveGridDriver.STATUS_ABSENT, D5OntAdaptiveGridDriver.STATUS_UNREADABLE)
+
 """
-    load_host(root) -> NamedTuple
+    load_host(root; toy = false, cell_tasks_only = false) -> NamedTuple
 
 One host's merge output: `merge_provenance.json`, `d5_cells.tsv` (whose columns
-must equal `cell_row_columns()` exactly, so a table from other code is refused)
-and `d5_survival.tsv` (read entirely as text: survival is only compared and
-copied, never computed on, so text equality is the exact test).
+must equal `cell_row_columns()` exactly, so a table from other code is refused,
+and whose statuses must be ones a merge writes) and `d5_survival.tsv` (read
+entirely as text: survival is only compared and copied, never computed on, so
+text equality is the exact test). The root's `run_manifest.json` must record the
+same mode (`toy`) as this combine: a toy root would otherwise fill full-grid
+cells, or a toy grid pass as a partial full one.
 """
-function load_host(root::AbstractString)
+function load_host(root::AbstractString; toy::Bool = false, cell_tasks_only::Bool = false)
     isdir(root) || error("host root $(root) is not a directory")
+    manifest_path = joinpath(root, "run_manifest.json")
+    isfile(manifest_path) || error("$(manifest_path) not found; not a D5 grid root")
+    manifest = JSON.parsefile(manifest_path)
+    manifest_toy = get(manifest, "toy", nothing)
+    manifest_toy isa Bool || error("$(manifest_path) has no boolean \"toy\"")
+    manifest_toy == toy ||
+        error("$(manifest_path) records a $(manifest_toy ? "toy" : "full") grid, but this " *
+              "combine is $(toy ? "--toy" : "a full grid"); never combine across modes")
     prov_path = joinpath(root, "merge_provenance.json")
     isfile(prov_path) ||
         error("$(prov_path) not found; run --phase merge on that host first")
@@ -123,21 +165,48 @@ function load_host(root::AbstractString)
     for key in PROVENANCE_REQUIRED_KEYS
         haskey(provenance, key) || error("$(prov_path) has no \"$(key)\"")
     end
+    provenance["unreadable_checkpoints"] isa AbstractVector ||
+        error("$(prov_path): \"unreadable_checkpoints\" is not a list")
     cells = read_tsv_rows(joinpath(root, "d5_cells.tsv"); types = cell_column_types())
     expected_columns = D5OntAdaptiveGridDriver.cell_row_columns()
     cells.columns == expected_columns ||
         error("$(joinpath(root, "d5_cells.tsv")) has columns $(cells.columns); this code's " *
               "cell_row has $(expected_columns). Re-run --phase merge on that host with " *
               "the grid's code.")
+    for row in cells.rows
+        status = get(row, "status", missing)
+        any(s -> isequal(status, s), KNOWN_STATUSES) ||
+            error("$(joinpath(root, "d5_cells.tsv")): cell $(get(row, "cell_id", missing)) " *
+                  "has unknown status $(repr(status)); expected one of $(KNOWN_STATUSES)")
+    end
     survival = read_tsv_rows(joinpath(root, "d5_survival.tsv");
         types = Union{Missing, String})
     for key in ("read_set_id", "k")
         key in survival.columns ||
             error("$(joinpath(root, "d5_survival.tsv")) has no $(key) column")
     end
-    label = "$(provenance["host"]) ($(root))"
-    return (; root = String(root), label, provenance, cell_rows = cells.rows,
-        survival_columns = survival.columns, survival_rows = survival.rows)
+    label = "$(something(provenance["host"], "unknown host")) ($(root))"
+    return (; root = String(root), label, provenance, cell_tasks_only,
+        cell_rows = cells.rows, survival_columns = survival.columns,
+        survival_rows = survival.rows)
+end
+
+"""
+    restrict_cell_task_host(h, alone_ids) -> NamedTuple
+
+For a `--cell-tasks-only` host: keep only rows of cells that run alone (plus ids
+outside the registry, so they are still reported), drop its survival, and count
+what was ignored. Other hosts pass through with zero ignored.
+"""
+function restrict_cell_task_host(h, alone_ids)
+    h.cell_tasks_only ||
+        return merge(h, (; n_ignored_rows = 0, n_ignored_survival_rows = 0))
+    keep(row) = !(get(row, "cell_id", missing) in keys(alone_ids)) ||
+                alone_ids[row["cell_id"]]
+    kept = filter(keep, h.cell_rows)
+    n_ignored = count(r -> !keep(r) && is_measured(r), h.cell_rows)
+    return merge(h, (; cell_rows = kept, survival_rows = Dict{String, Any}[],
+        n_ignored_rows = n_ignored, n_ignored_survival_rows = length(h.survival_rows)))
 end
 
 # === Union ===
@@ -207,14 +276,17 @@ function union_cells(hosts, expected)
 end
 
 """
-    union_survival(hosts) -> NamedTuple
+    union_survival(hosts, registered_read_sets) -> NamedTuple
 
 Survival rows keyed by (read_set_id, k), sorted by read set then rung. Every
 host must have the same survival columns. A key on two hosts with any differing
-value is a conflict (reported with the differing columns); identical duplicates
-are counted and kept once. A key twice in ONE host table is an error.
+value is a conflict (reported with every host and the differing columns) and is
+DROPPED from the rows: no host wins, as for a collided cell. Identical
+duplicates are counted and kept once. A key twice in ONE host table is an error.
+Registered read sets with no rows are `missing_read_sets`; read sets with rows
+that are not registered are `unregistered_read_sets`.
 """
-function union_survival(hosts)
+function union_survival(hosts, registered_read_sets)
     columns = hosts[1].survival_columns
     for h in hosts
         h.survival_columns == columns ||
@@ -222,7 +294,7 @@ function union_survival(hosts)
                   "$(hosts[1].label)'s $(columns)")
     end
     chosen = Dict{Tuple{String, String}, Tuple{String, Dict{String, Any}}}()
-    conflicts = NamedTuple[]
+    conflicted = Dict{Tuple{String, String}, NamedTuple}()
     n_duplicates = 0
     for h in hosts
         seen = Set{Tuple{String, String}}()
@@ -233,15 +305,19 @@ function union_survival(hosts)
             key = (rs, k)
             key in seen && error("$(h.label): survival row $(rs) k=$(k) appears twice")
             push!(seen, key)
-            if haskey(chosen, key)
+            if haskey(conflicted, key)
+                c = conflicted[key]
+                push!(c.hosts, h.label)
+                prior = chosen[key][2]
+                union!(c.columns, [col for col in columns if !isequal(prior[col], row[col])])
+            elseif haskey(chosen, key)
                 prior_label, prior = chosen[key]
                 differing = [c for c in columns if !isequal(prior[c], row[c])]
                 if isempty(differing)
                     n_duplicates += 1
                 else
-                    push!(conflicts,
-                        (; read_set_id = rs, k, hosts = [prior_label, h.label],
-                            columns = differing))
+                    conflicted[key] = (; read_set_id = rs, k,
+                        hosts = [prior_label, h.label], columns = differing)
                 end
             else
                 chosen[key] = (h.label, row)
@@ -254,9 +330,15 @@ function union_survival(hosts)
             error("survival row $(key[1]) has a non-integer k $(repr(key[2]))")
         return k
     end
-    ordered = sort(collect(keys(chosen)); by = key -> (key[1], rung(key)))
+    ordered = sort([key for key in keys(chosen) if !haskey(conflicted, key)];
+        by = key -> (key[1], rung(key)))
     rows = [chosen[key][2] for key in ordered]
-    return (; rows, columns, conflicts, n_duplicates)
+    conflicts = sort(collect(values(conflicted)); by = c -> (c.read_set_id, rung((c.read_set_id, c.k))))
+    present = Set(key[1] for key in keys(chosen))
+    missing_read_sets = sort([rs for rs in registered_read_sets if !(rs in present)])
+    unregistered_read_sets = sort(collect(setdiff(present, Set(registered_read_sets))))
+    return (; rows, columns, conflicts, n_duplicates, missing_read_sets,
+        unregistered_read_sets)
 end
 
 # === Verdict ===
@@ -288,47 +370,78 @@ end
 preview(ids; n = 10) = join(first(ids, n), ", ") * (length(ids) > n ? ", ..." : "")
 
 """
-    combine_verdict(p, extra; allow_incomplete) -> NamedTuple
+    combine_verdict(p, extra; allow_incomplete, allow_default_budget,
+        incomplete_extra = []) -> NamedTuple
 
 The run script's `merge_verdict` with `allow_mixed_code = false` (a combined
-grid is one code version, no flag), plus the combine's own blocking problems
-`extra`, a vector of `(count, reason)`, none of them waivable.
+grid is one code version, no flag), plus the combine's own problems: `extra`, a
+vector of `(count, reason)`, none of them waivable, and `incomplete_extra`,
+waived by `--allow-incomplete` like the merge's incomplete cells.
 """
-function combine_verdict(p, extra; allow_incomplete::Bool)
-    v = merge_verdict(p; allow_incomplete, allow_mixed_code = false)
-    blocking = v.blocking
+function combine_verdict(p, extra; allow_incomplete::Bool, allow_default_budget::Bool,
+        incomplete_extra = [])
+    v = merge_verdict(p; allow_incomplete, allow_mixed_code = false, allow_default_budget)
+    blocking, waived = v.blocking, v.waived
     blocking_reasons = copy(v.blocking_reasons)
+    waived_reasons = copy(v.waived_reasons)
     for (n, reason) in extra
         n > 0 || continue
         blocking += n
         push!(blocking_reasons, reason)
     end
-    return (; blocking, waived = v.waived, blocking_reasons,
-        waived_reasons = v.waived_reasons)
+    for (n, reason) in incomplete_extra
+        n > 0 || continue
+        if allow_incomplete
+            waived += n
+            push!(waived_reasons, reason)
+        else
+            blocking += n
+            push!(blocking_reasons, reason)
+        end
+    end
+    return (; blocking, waived, blocking_reasons, waived_reasons)
 end
 
 """
-    combine_hosts(hosts; toy, allow_incomplete, expected) -> NamedTuple
+    combine_hosts(hosts; toy, allow_incomplete, allow_default_budget, expected,
+        combiner_git) -> NamedTuple
 
 Pure combine over `load_host` results. `expected` defaults to the run script's
 `expected_cells(toy, has_b)` (Phase B only once a host table has a Phase B row);
-tests pass a small registered subset. Returns the union frames, the recomputed
-`illumina_optimum` / `replicate_evaluability` tables, and the verdict.
+tests pass a small registered subset. `--cell-tasks-only` hosts are first
+restricted to the cells that run alone. `combiner_git` is this checkout's
+`git_provenance()`: it recomputes the derived tables, so it must be clean.
+Returns the union frames, the recomputed `illumina_optimum` /
+`replicate_evaluability` tables, and the verdict.
 """
 function combine_hosts(hosts; toy::Bool = false, allow_incomplete::Bool = false,
-        expected = nothing)
+        allow_default_budget::Bool = false, expected = nothing,
+        combiner_git = git_provenance())
     isempty(hosts) && error("no host roots given")
+    registry = expected === nothing ? expected_cells(toy, true) : expected
+    alone_ids = Dict(D5OntAdaptiveGridDriver.cell_id(c) => D5OntAdaptiveGridDriver.runs_alone(c)
+    for c in registry)
+    hosts = [restrict_cell_task_host(h, alone_ids) for h in hosts]
     has_b = has_phase_b(hosts)
     expected = expected === nothing ? expected_cells(toy, has_b) : expected
     cells_union = union_cells(hosts, expected)
-    survival_union = union_survival(hosts)
+    registered_read_sets = unique(D5OntAdaptiveGridDriver.read_set_id(
+        D5OntAdaptiveGridDriver.read_set_of(c)) for c in expected)
+    survival_union = union_survival(hosts, registered_read_sets)
     cells = frame(cells_union.rows, D5OntAdaptiveGridDriver.cell_row_columns())
     survival = frame(survival_union.rows, survival_union.columns)
 
     n_unreadable_entries = length(unique(String(e)
     for h in hosts for e in h.provenance["unreadable_checkpoints"]))
-    p = merge_problems(cells_union.rows; n_unreadable_entries)
+    p = merge_problems(cells_union.rows; n_unreadable_entries, check_budget = !toy)
     code = code_version_problems(hosts)
+    julia_versions = sort(unique(string(get(r, "julia_version", missing))
+    for r in cells_union.rows
+    if is_measured(r) && !ismissing(get(r, "julia_version", missing))))
+    combiner_unclean = combiner_git.dirty !== false ||
+                       any(x -> isequal(combiner_git.sha, x), (nothing, missing, "unknown"))
+    missing_sets = survival_union.missing_read_sets
+    unregistered_sets = survival_union.unregistered_read_sets
     collided = [c.cell_id for c in cells_union.collisions]
     conflict_sets = unique(c.read_set_id for c in survival_union.conflicts)
     extra = [
@@ -350,25 +463,44 @@ function combine_hosts(hosts; toy::Bool = false, allow_incomplete::Bool = false,
             "$(preview(code.off_provenance))"),
         (length(survival_union.conflicts),
             "$(length(survival_union.conflicts)) survival row(s) differ between hosts " *
-            "for read set(s) $(preview(conflict_sets)) (never waivable)")]
-    verdict = combine_verdict(p, extra; allow_incomplete)
+            "for read set(s) $(preview(conflict_sets)) (dropped from d5_survival.tsv; " *
+            "never waivable)"),
+        (length(unregistered_sets),
+            "survival rows for $(length(unregistered_sets)) read set(s) that are not " *
+            "registered in this grid (never waivable): $(preview(unregistered_sets))"),
+        (combiner_unclean ? 1 : 0,
+            "the combiner's own Mycelia checkout is unclean or unknown " *
+            "($(combiner_git.sha), dirty=$(combiner_git.dirty)); it recomputes the " *
+            "derived tables, so it must be clean (never waivable)")]
+    incomplete_extra = [
+        (length(missing_sets),
+            "$(length(missing_sets)) registered read set(s) have no survival rows on any " *
+            "host: $(preview(missing_sets))")]
+    verdict = combine_verdict(p, extra; allow_incomplete, allow_default_budget,
+        incomplete_extra)
     return (; cells, survival, illumina = illumina_optimum(cells),
-        replicate = replicate_evaluability(cells), problems = p, verdict, code,
+        replicate = replicate_evaluability(cells), problems = p, verdict, code, hosts,
         has_b, n_expected = length(expected), origin = cells_union.origin,
         collisions = cells_union.collisions, unknown_ids = cells_union.unknown_ids,
         survival_conflicts = survival_union.conflicts,
-        n_survival_duplicates = survival_union.n_duplicates)
+        n_survival_duplicates = survival_union.n_duplicates,
+        missing_read_sets = missing_sets, unregistered_read_sets = unregistered_sets,
+        julia_versions, combiner_git)
 end
 
 # === Output ===
 
 """JSON-ready provenance for one combine (inputs, counts, collisions, verdict)."""
-function combine_provenance(hosts, result; allow_incomplete::Bool, toy::Bool,
-        invocation::AbstractString)
-    git = git_provenance()
+function combine_provenance(result; allow_incomplete::Bool, allow_default_budget::Bool,
+        toy::Bool, invocation::AbstractString)
+    git = result.combiner_git
+    hosts = result.hosts
     p = result.problems
     v = result.verdict
     inputs = [Dict{String, Any}("root" => h.root, "host" => h.provenance["host"],
+                  "cell_tasks_only" => h.cell_tasks_only,
+                  "n_ignored_rows" => h.n_ignored_rows,
+                  "n_ignored_survival_rows" => h.n_ignored_survival_rows,
                   "mycelia_git_sha" => h.provenance["mycelia_git_sha"],
                   "git_dirty" => h.provenance["git_dirty"],
                   "merge_generated" => get(h.provenance, "generated", nothing),
@@ -384,7 +516,12 @@ function combine_provenance(hosts, result; allow_incomplete::Bool, toy::Bool,
         "combiner_mycelia_git_sha" => git.sha,
         "combiner_git_dirty" => jsonable(git.dirty), "combiner_host" => gethostname(),
         "inputs" => inputs, "toy" => toy,
-        "overrides" => Dict("allow_incomplete" => allow_incomplete),
+        "overrides" => Dict("allow_incomplete" => allow_incomplete,
+            "allow_default_budget" => allow_default_budget),
+        "n_default_budget" => toy ? nothing : p.n_default_budget,
+        "survival_missing_read_sets" => result.missing_read_sets,
+        "survival_unregistered_read_sets" => result.unregistered_read_sets,
+        "julia_versions" => result.julia_versions,
         "n_rows" => DataFrames.nrow(result.cells), "n_expected" => result.n_expected,
         "phase_b_expected" => result.has_b,
         "n_absent" => p.n_absent, "n_unreadable" => p.n_unreadable,
@@ -407,16 +544,21 @@ function combine_provenance(hosts, result; allow_incomplete::Bool, toy::Bool,
         "invocation" => invocation)
 end
 
-"""Write the four tables and combine_provenance.json into `out`, each atomically."""
-function write_combined(out::AbstractString, hosts, result; allow_incomplete::Bool,
-        toy::Bool, invocation::AbstractString)
+"""
+Write the four tables and combine_provenance.json into `out`, each atomically.
+Any previous combine_provenance.json is removed first, so a failure part-way
+never leaves new tables next to an older verdict.
+"""
+function write_combined(out::AbstractString, result; allow_incomplete::Bool,
+        allow_default_budget::Bool, toy::Bool, invocation::AbstractString)
     mkpath(out)
+    rm(joinpath(out, "combine_provenance.json"); force = true)
     publish_tsv(joinpath(out, "d5_cells.tsv"), result.cells)
     publish_tsv(joinpath(out, "d5_survival.tsv"), result.survival)
     publish_tsv(joinpath(out, "illumina_none_optimum.tsv"), result.illumina)
     publish_tsv(joinpath(out, "replicate_evaluability.tsv"), result.replicate)
     D5OntAdaptiveGridDriver.save_json_atomically(joinpath(out, "combine_provenance.json"),
-        combine_provenance(hosts, result; allow_incomplete, toy, invocation))
+        combine_provenance(result; allow_incomplete, allow_default_budget, toy, invocation))
     return out
 end
 
@@ -426,29 +568,48 @@ end
 resolved(path) = ispath(path) ? realpath(path) : normpath(abspath(path))
 
 """
-    parse_combine_cli(args) -> (; out, roots, allow_incomplete, toy)
+    parse_combine_cli(args) -> (; out, roots, cell_task_roots, allow_incomplete,
+        allow_default_budget, toy)
 
-Throws `ArgumentError` on bad arguments: no --out, --out given twice or empty,
-an unknown flag, no host root, a root that is not a directory, a root given
-twice, or --out equal to a host root (it would overwrite that host's tables).
+Throws `ArgumentError` on bad arguments: no --out, --out given twice, empty or
+a flag, an unknown flag, no host root, a root that is not a directory, a root
+given twice, or --out equal to a host root (it would overwrite that host's
+tables). `roots` holds every host root (the `--cell-tasks-only` ones included);
+`cell_task_roots` the subset that contributes only cells run alone.
 """
 function parse_combine_cli(args::AbstractVector{<:AbstractString})
     out = nothing
     roots = String[]
+    cell_task_roots = String[]
     allow_incomplete = false
+    allow_default_budget = false
     toy = false
+    function value(i, flag)
+        i < length(args) || throw(ArgumentError("$(flag) requires a value"))
+        v = args[i + 1]
+        isempty(strip(v)) && throw(ArgumentError("$(flag) must be a non-empty path"))
+        startswith(v, "--") &&
+            throw(ArgumentError("$(flag) needs a path, got the flag $(repr(v))"))
+        return v
+    end
     i = 1
     while i <= length(args)
         a = args[i]
         if a == "--out"
             out === nothing || throw(ArgumentError("--out given more than once"))
-            i < length(args) || throw(ArgumentError("--out requires a value"))
-            out = args[i + 1]
-            isempty(strip(out)) && throw(ArgumentError("--out must be a non-empty path"))
+            out = value(i, a)
+            i += 2
+            continue
+        elseif a == "--cell-tasks-only"
+            r = value(i, a)
+            push!(roots, r)
+            push!(cell_task_roots, r)
             i += 2
             continue
         elseif a == "--allow-incomplete"
             allow_incomplete = true
+        elseif a == "--allow-default-budget"
+            allow_default_budget = true
         elseif a == "--toy"
             toy = true
         elseif startswith(a, "--")
@@ -469,17 +630,23 @@ function parse_combine_cli(args::AbstractVector{<:AbstractString})
     resolved(out) in resolved_roots &&
         throw(ArgumentError("--out $(repr(out)) is a host root; it would overwrite " *
                             "that host's tables"))
-    return (; out = resolved(out), roots = resolved_roots, allow_incomplete, toy)
+    length(cell_task_roots) < length(roots) ||
+        throw(ArgumentError("every root is --cell-tasks-only; at least one host must " *
+                            "contribute the read-set cells and survival"))
+    return (; out = resolved(out), roots = resolved_roots,
+        cell_task_roots = resolved.(cell_task_roots), allow_incomplete,
+        allow_default_budget, toy)
 end
 
 """
-    main(args; expected) -> Int
+    main(args; expected, combiner_git) -> Int
 
 0 ok; 3 blocked (tables written); 1 bad arguments. Unreadable or malformed
-input throws (Julia then exits 1). `expected` is passed to `combine_hosts`
-(tests only).
+input throws (Julia then exits 1). `expected` and `combiner_git` are passed to
+`combine_hosts` (tests only; `combiner_git` defaults to this checkout's).
 """
-function main(args::AbstractVector{<:AbstractString} = ARGS; expected = nothing)
+function main(args::AbstractVector{<:AbstractString} = ARGS; expected = nothing,
+        combiner_git = nothing)
     cli = try
         parse_combine_cli(args)
     catch e
@@ -489,15 +656,22 @@ function main(args::AbstractVector{<:AbstractString} = ARGS; expected = nothing)
         return 1
     end
     println("=== D5 cross-host combine$(cli.toy ? " (toy)" : "")  $(Dates.now()) ===")
-    hosts = [load_host(r) for r in cli.roots]
+    hosts = [load_host(r; cli.toy, cell_tasks_only = r in cli.cell_task_roots)
+             for r in cli.roots]
     for h in hosts
-        println("  $(h.label): $(count(is_measured, h.cell_rows)) measured row(s), " *
-                "$(length(h.survival_rows)) survival row(s), Mycelia " *
-                "$(h.provenance["mycelia_git_sha"])")
+        println("  $(h.label)$(h.cell_tasks_only ? " [cell tasks only]" : ""): " *
+            "$(count(is_measured, h.cell_rows)) measured row(s), " *
+            "$(length(h.survival_rows)) survival row(s), Mycelia " *
+            "$(h.provenance["mycelia_git_sha"])")
     end
-    result = combine_hosts(hosts; cli.toy, cli.allow_incomplete, expected)
+    git = combiner_git === nothing ? git_provenance() : combiner_git
+    result = combine_hosts(hosts; cli.toy, cli.allow_incomplete, cli.allow_default_budget,
+        expected, combiner_git = git)
     invocation = "julia --project=. benchmarking/d5_combine_hosts.jl " * join(args, " ")
-    write_combined(cli.out, hosts, result; cli.allow_incomplete, cli.toy, invocation)
+    write_combined(cli.out, result; cli.allow_incomplete, cli.allow_default_budget,
+        cli.toy, invocation)
+    length(result.julia_versions) > 1 &&
+        @warn "measured rows come from more than one Julia version" result.julia_versions
     v = result.verdict
     n_ok = count(isequal(D5OntAdaptiveGridDriver.STATUS_OK), result.cells.status)
     println("combined $(DataFrames.nrow(result.cells)) rows ($(n_ok) ok, " *
