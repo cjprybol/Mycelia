@@ -1659,12 +1659,21 @@ function _viterbi_correct_observation(
     return Rhizomorph.ViterbiDecodingResult(path, best_score, diagnostics)
 end
 
-# Keep only the top-`beam_width` states (by score, hash tie-break) of a
-# state->score layer dict, IN PLACE. No-op when the dict already fits. Mirrors
+# Keep only the top-`beam_width` states (by score, deterministic tie-break) of
+# a state->score layer dict, IN PLACE. No-op when the dict already fits. Mirrors
 # `_prune_correction_beam` but for a single phase layer of the pair-HMM.
+@inline function _beam_state_comes_before(a::Any, b::Any)::Bool
+    return hash(a) > hash(b)
+end
+
 function _beam_prune_layer!(scores::Dict{S, Float64}, beam_width::Int) where {S}
     length(scores) <= beam_width && return scores
-    ordered = sort!(collect(scores); by = kv -> (last(kv), hash(first(kv))), rev = true)
+    ordered = sort!(collect(scores); lt = (a, b) -> begin
+        sa = last(a)
+        sb = last(b)
+        sa != sb && return sa > sb
+        return _beam_state_comes_before(first(a), first(b))
+    end)
     keep = Set{S}(first(kv) for kv in Iterators.take(ordered, beam_width))
     for state in collect(keys(scores))
         state in keep || delete!(scores, state)
@@ -1719,6 +1728,98 @@ struct _IndelFrontierCell{V}
     run_length::Int
 end
 
+@inline function _indel_phase_code(phase::Symbol)::UInt8
+    phase === :M && return 0x01
+    phase === :I && return 0x02
+    phase === :D && return 0x03
+    return 0x00
+end
+
+@inline function _indel_strand_code(strand::Rhizomorph.StrandOrientation)::UInt8
+    return strand == Rhizomorph.Forward ? 0x00 : 0x01
+end
+
+@inline function Base.:(==)(a::_IndelFrontierCell{V}, b::_IndelFrontierCell{V}) where {V}
+    return a.vertex == b.vertex &&
+           a.strand == b.strand &&
+           a.phase === b.phase &&
+           a.net_gap == b.net_gap &&
+           a.run_length == b.run_length
+end
+
+@inline function Base.isequal(a::_IndelFrontierCell{V}, b::_IndelFrontierCell{V}) where {V}
+    return Base.isequal(a.vertex, b.vertex) &&
+           a.strand == b.strand &&
+           a.phase === b.phase &&
+           a.net_gap == b.net_gap &&
+           a.run_length == b.run_length
+end
+
+# Value-based hash so frontier sets, Dict ordering, and precompile caches never
+# depend on objectid(DataType) or Symbol addresses (td-o90v).
+@inline function Base.hash(cell::_IndelFrontierCell, h::UInt)::UInt
+    phase_code = _indel_phase_code(cell.phase)
+    vertex_key = cell.vertex isa Symbol ? String(cell.vertex) : cell.vertex
+    h = Base.hash(vertex_key, h)
+    h = Base.hash(_indel_strand_code(cell.strand), h)
+    h = phase_code == 0x00 ? Base.hash(String(cell.phase), h) : Base.hash(phase_code, h)
+    h = Base.hash(cell.net_gap, h)
+    return Base.hash(cell.run_length, h)
+end
+
+@inline _indel_vertex_isless(a::Kmers.Kmer, b::Kmers.Kmer)::Bool = a < b
+@inline _indel_vertex_isless(a::AbstractString, b::AbstractString)::Bool = isless(a, b)
+@inline _indel_vertex_isless(a::Real, b::Real)::Bool = isless(a, b)
+@inline _indel_vertex_isless(a::Symbol, b::Symbol)::Bool = isless(a, b)
+@inline _indel_vertex_isless(a::Any, b::Any)::Bool = isless(string(a), string(b))
+
+@inline function _indel_cell_isless(a::_IndelFrontierCell, b::_IndelFrontierCell)::Bool
+    if !Base.isequal(a.vertex, b.vertex)
+        return _indel_vertex_isless(a.vertex, b.vertex)
+    end
+    sa = _indel_strand_code(a.strand)
+    sb = _indel_strand_code(b.strand)
+    sa != sb && return sa < sb
+    pa = _indel_phase_code(a.phase)
+    pb = _indel_phase_code(b.phase)
+    pa != pb && return pa < pb
+    a.phase !== b.phase && return isless(a.phase, b.phase)
+    a.net_gap != b.net_gap && return a.net_gap < b.net_gap
+    return a.run_length < b.run_length
+end
+
+@inline function _indel_pred_isless(
+        a::Tuple{Int, _IndelFrontierCell},
+        b::Tuple{Int, _IndelFrontierCell},
+)::Bool
+    first(a) != first(b) && return first(a) < first(b)
+    return _indel_cell_isless(last(a), last(b))
+end
+
+@inline function _beam_state_comes_before(
+        a::_IndelFrontierCell,
+        b::_IndelFrontierCell,
+)::Bool
+    return _indel_cell_isless(a, b)
+end
+
+@inline function _indel_should_replace_cell(
+        scores::Dict{S, Float64},
+        backpointers::Dict{C, Union{Nothing, C}},
+        next_state::S,
+        cand::Float64,
+        read_index::Int,
+        pred_cell::C,
+)::Bool where {S <: _IndelFrontierCell, C}
+    haskey(scores, next_state) || return true
+    existing = scores[next_state]
+    cand > existing && return true
+    cand < existing && return false
+    existing_pred = get(backpointers, (read_index, next_state), nothing)
+    existing_pred === nothing && return true
+    return _indel_pred_isless(pred_cell, existing_pred)
+end
+
 struct _IndelFrontierIndexedEdge{V}
     target::V
     strand_pairs::Vector{
@@ -1755,8 +1856,9 @@ rehash target and are swapped with the live table after each rehash.
 
 Each stored cell's `hash` is kept in `hashes`, so a rehash places cells by the
 stored value instead of hashing every cell again (`Base.rehash!` recomputes
-it; the value, and so the layout, is the same). Hashing a frontier cell goes
-through `objectid`, which is the probe's most expensive step.
+it; the value, and so the layout, is the same). Hashing `_IndelFrontierCell`
+uses its deterministic value-based `Base.hash` rather than `objectid`, and
+keeping the hash avoids recomputing `Base.hash` on `rehash`.
 """
 mutable struct _IndelFrontierCellSet{C}
     slots::Vector{UInt8}
@@ -2155,7 +2257,10 @@ function _indel_frontier_edge_strands(
     end
     isempty(strand_pairs) && push!(
         strand_pairs, (Rhizomorph.Forward, Rhizomorph.Forward))
-    return collect(strand_pairs)
+    return sort!(collect(strand_pairs); by = pair -> (
+        _indel_strand_code(first(pair)),
+        _indel_strand_code(last(pair)),
+    ))
 end
 
 function _indel_frontier_successor_index(
@@ -2392,18 +2497,21 @@ function _indel_frontier_start_strands(
         end
     end
 
+    ordered = Rhizomorph.StrandOrientation[]
+    Rhizomorph.Forward in outgoing && push!(ordered, Rhizomorph.Forward)
+    Rhizomorph.Reverse in outgoing && push!(ordered, Rhizomorph.Reverse)
     if strand_mode == :canonical
         if configured in outgoing || isempty(outgoing)
             return [configured]
         end
-        return [first(outgoing)]
+        return [first(ordered)]
     end
     if isempty(outgoing)
         other = configured == Rhizomorph.Forward ?
                 Rhizomorph.Reverse : Rhizomorph.Forward
         return [configured, other]
     end
-    return collect(outgoing)
+    return ordered
 end
 
 function _indel_frontier_start_strands(
@@ -2988,9 +3096,11 @@ function _viterbi_correct_observation_indel(
                     band === nothing ? 0 : state.net_gap + 1,
                     1,
                 )
-                if !haskey(del_scores, next_state) || cand > del_scores[next_state]
+                pred_cell = (read_index, state)
+                if _indel_should_replace_cell(
+                        del_scores, backpointers, next_state, cand, read_index, pred_cell)
                     del_scores[next_state] = cand
-                    backpointers[(read_index, next_state)] = (read_index, state)
+                    backpointers[(read_index, next_state)] = pred_cell
                 end
             end
         end
@@ -3011,9 +3121,11 @@ function _viterbi_correct_observation_indel(
                         band === nothing ? 0 : state.net_gap + 1,
                         hop,
                     )
-                    if !haskey(del_scores, next_state) || cand > del_scores[next_state]
+                    pred_cell = (read_index, state)
+                    if _indel_should_replace_cell(
+                            del_scores, backpointers, next_state, cand, read_index, pred_cell)
                         del_scores[next_state] = cand
-                        backpointers[(read_index, next_state)] = (read_index, state)
+                        backpointers[(read_index, next_state)] = pred_cell
                     end
                 end
             end
@@ -3105,10 +3217,11 @@ function _viterbi_correct_observation_indel(
                         state.net_gap,
                         0,
                     )
-                    if !haskey(new_match, next_state) || cand > new_match[next_state]
+                    pred_cell = (read_index - 1, state)
+                    if _indel_should_replace_cell(
+                            new_match, backpointers, next_state, cand, read_index, pred_cell)
                         new_match[next_state] = cand
-                        backpointers[(read_index, next_state)] =
-                            (read_index - 1, state)
+                        backpointers[(read_index, next_state)] = pred_cell
                     end
                 end
             end
@@ -3128,10 +3241,11 @@ function _viterbi_correct_observation_indel(
                     band === nothing ? 0 : state.net_gap - 1,
                     1,
                 )
-                if !haskey(new_ins, next_state) || cand > new_ins[next_state]
+                pred_cell = (read_index - 1, state)
+                if _indel_should_replace_cell(
+                        new_ins, backpointers, next_state, cand, read_index, pred_cell)
                     new_ins[next_state] = cand
-                    backpointers[(read_index, next_state)] =
-                        (read_index - 1, state)
+                    backpointers[(read_index, next_state)] = pred_cell
                 end
             end
             for (state, score) in ins_scores
@@ -3145,10 +3259,11 @@ function _viterbi_correct_observation_indel(
                     band === nothing ? 0 : state.net_gap - 1,
                     state.run_length + 1,
                 )
-                if !haskey(new_ins, next_state) || cand > new_ins[next_state]
+                pred_cell = (read_index - 1, state)
+                if _indel_should_replace_cell(
+                        new_ins, backpointers, next_state, cand, read_index, pred_cell)
                     new_ins[next_state] = cand
-                    backpointers[(read_index, next_state)] =
-                        (read_index - 1, state)
+                    backpointers[(read_index, next_state)] = pred_cell
                 end
             end
         end
@@ -3195,17 +3310,18 @@ function _viterbi_correct_observation_indel(
 
     # Endpoint: the best-scoring complete state at the final read index. When a
     # target vertex is pinned, restrict to states on it. Deterministic tie-break by
-    # score, vertex, phase, net gap, and run length keeps equal-score variants
-    # reproducible.
+    # score, vertex, strand, phase, net gap, and run length keeps equal-score
+    # variants reproducible.
     best_score = -Inf
     best_cell::Union{Nothing, Cell} = nothing
-    best_key = (-Inf, "", "", typemin(Int), typemin(Int))
+    best_key = (-Inf, "", UInt8(0), "", typemin(Int), typemin(Int))
     for scores in (match_scores, ins_scores, del_scores)
         for (state, score) in scores
             (target_vertex !== nothing && state.vertex != target_vertex) && continue
             key = (
                 score,
                 string(state.vertex),
+                _indel_strand_code(state.strand),
                 string(state.phase),
                 state.net_gap,
                 state.run_length,
@@ -3348,18 +3464,21 @@ function _viterbi_start_strands(
     end
 
     outgoing = _viterbi_outgoing_strands(graph, vertex)
+    ordered = Rhizomorph.StrandOrientation[]
+    Rhizomorph.Forward in outgoing && push!(ordered, Rhizomorph.Forward)
+    Rhizomorph.Reverse in outgoing && push!(ordered, Rhizomorph.Reverse)
     if strand_mode == :canonical
         if configured in outgoing || isempty(outgoing)
             return Rhizomorph.StrandOrientation[configured]
         end
-        return Rhizomorph.StrandOrientation[first(outgoing)]
+        return Rhizomorph.StrandOrientation[first(ordered)]
     end
 
     if isempty(outgoing)
         other = configured == Rhizomorph.Forward ? Rhizomorph.Reverse : Rhizomorph.Forward
         return Rhizomorph.StrandOrientation[configured, other]
     end
-    return collect(outgoing)
+    return ordered
 end
 
 function _viterbi_outgoing_strands(
