@@ -48,9 +48,11 @@
 # cells run alone, e.g. on the large-memory host). A cell task needs its read
 # set prepared on the same root, so that host also ran the read-set tasks and
 # holds duplicates of cells and survival another host owns. From such a root the
-# combine takes ONLY rows of cells that run alone; its other rows and its
-# survival are ignored (counted in the provenance), so every cell has exactly
-# one source by rule rather than a collision.
+# combine takes ONLY rows (and unreadable checkpoints) of cells that run alone;
+# its other rows are ignored and counted, so every cell has exactly one source by
+# rule rather than a collision. Its survival is never a source but is COMPARED
+# with the owner's: equal survival is the evidence that both hosts assembled the
+# same reads, so a difference blocks like any survival conflict.
 #
 # Exit codes: 0 ok; 3 blocked (the tables are still written, as run_merge does,
 # but must not be used as the grid result); 1 bad arguments or unreadable input.
@@ -194,19 +196,29 @@ end
 """
     restrict_cell_task_host(h, alone_ids) -> NamedTuple
 
-For a `--cell-tasks-only` host: keep only rows of cells that run alone (plus ids
-outside the registry, so they are still reported), drop its survival, and count
-what was ignored. Other hosts pass through with zero ignored.
+For a `--cell-tasks-only` host: keep only rows and unreadable checkpoints of
+cells that run alone (plus ids outside the registry, so they are still
+reported), and count what was ignored. Its survival is kept for comparison
+(`union_survival`). Other hosts pass through with zero ignored.
 """
 function restrict_cell_task_host(h, alone_ids)
     h.cell_tasks_only ||
-        return merge(h, (; n_ignored_rows = 0, n_ignored_survival_rows = 0))
-    keep(row) = !(get(row, "cell_id", missing) in keys(alone_ids)) ||
-                alone_ids[row["cell_id"]]
+        return merge(h, (; n_ignored_rows = 0, n_ignored_unreadable = 0))
+    owns(id) = !(id in keys(alone_ids)) || alone_ids[id]
+    keep(row) = owns(get(row, "cell_id", missing))
     kept = filter(keep, h.cell_rows)
-    n_ignored = count(r -> !keep(r) && is_measured(r), h.cell_rows)
-    return merge(h, (; cell_rows = kept, survival_rows = Dict{String, Any}[],
-        n_ignored_rows = n_ignored, n_ignored_survival_rows = length(h.survival_rows)))
+    dropped = filter(!keep, h.cell_rows)
+    entries = [String(e) for e in h.provenance["unreadable_checkpoints"]]
+    kept_entries = filter(owns, entries)
+    ignored_unreadable = union(
+        Set(String(r["cell_id"])
+        for r in dropped
+        if isequal(get(r, "status", missing), D5OntAdaptiveGridDriver.STATUS_UNREADABLE)),
+        setdiff(Set(entries), Set(kept_entries)))
+    provenance = merge(h.provenance, Dict{String, Any}("unreadable_checkpoints" => kept_entries))
+    return merge(h, (; cell_rows = kept, provenance,
+        n_ignored_rows = count(is_measured, dropped),
+        n_ignored_unreadable = length(ignored_unreadable)))
 end
 
 # === Union ===
@@ -280,9 +292,11 @@ end
 
 Survival rows keyed by (read_set_id, k), sorted by read set then rung. Every
 host must have the same survival columns. A key on two hosts with any differing
-value is a conflict (reported with every host and the differing columns) and is
-DROPPED from the rows: no host wins, as for a collided cell. Identical
-duplicates are counted and kept once. A key twice in ONE host table is an error.
+value is a conflict (reported with every host holding the key and the differing
+columns) and is DROPPED from the rows: no host wins, as for a collided cell.
+Identical duplicates are counted and kept once. A key twice in ONE host table is
+an error. A `--cell-tasks-only` host's rows are compared, never a source: a key
+only it holds is counted in `n_unmatched` (per host label) and not written.
 Registered read sets with no rows are `missing_read_sets`; read sets with rows
 that are not registered are `unregistered_read_sets`.
 """
@@ -293,10 +307,13 @@ function union_survival(hosts, registered_read_sets)
             error("$(h.label): d5_survival.tsv columns $(h.survival_columns) differ from " *
                   "$(hosts[1].label)'s $(columns)")
     end
-    chosen = Dict{Tuple{String, String}, Tuple{String, Dict{String, Any}}}()
-    conflicted = Dict{Tuple{String, String}, NamedTuple}()
-    n_duplicates = 0
-    for h in hosts
+    Key = Tuple{String, String}
+    chosen = Dict{Key, Dict{String, Any}}()
+    labels = Dict{Key, Vector{String}}()
+    differing = Dict{Key, Vector{String}}()
+    n_unmatched = Dict{String, Int}()
+    # Owners first, so a cell-task host is only ever compared against them.
+    for h in vcat(filter(h -> !h.cell_tasks_only, hosts), filter(h -> h.cell_tasks_only, hosts))
         seen = Set{Tuple{String, String}}()
         for row in h.survival_rows
             rs, k = row["read_set_id"], row["k"]
@@ -305,22 +322,15 @@ function union_survival(hosts, registered_read_sets)
             key = (rs, k)
             key in seen && error("$(h.label): survival row $(rs) k=$(k) appears twice")
             push!(seen, key)
-            if haskey(conflicted, key)
-                c = conflicted[key]
-                push!(c.hosts, h.label)
-                prior = chosen[key][2]
-                union!(c.columns, [col for col in columns if !isequal(prior[col], row[col])])
-            elseif haskey(chosen, key)
-                prior_label, prior = chosen[key]
-                differing = [c for c in columns if !isequal(prior[c], row[c])]
-                if isempty(differing)
-                    n_duplicates += 1
-                else
-                    conflicted[key] = (; read_set_id = rs, k,
-                        hosts = [prior_label, h.label], columns = differing)
-                end
+            if haskey(chosen, key)
+                push!(labels[key], h.label)
+                diff = [c for c in columns if !isequal(chosen[key][c], row[c])]
+                isempty(diff) || union!(get!(differing, key, String[]), diff)
+            elseif h.cell_tasks_only
+                n_unmatched[h.label] = get(n_unmatched, h.label, 0) + 1
             else
-                chosen[key] = (h.label, row)
+                chosen[key] = row
+                labels[key] = [h.label]
             end
         end
     end
@@ -330,14 +340,17 @@ function union_survival(hosts, registered_read_sets)
             error("survival row $(key[1]) has a non-integer k $(repr(key[2]))")
         return k
     end
-    ordered = sort([key for key in keys(chosen) if !haskey(conflicted, key)];
-        by = key -> (key[1], rung(key)))
-    rows = [chosen[key][2] for key in ordered]
-    conflicts = sort(collect(values(conflicted)); by = c -> (c.read_set_id, rung((c.read_set_id, c.k))))
+    by_rung(key) = (key[1], rung(key))
+    ordered = sort([key for key in keys(chosen) if !haskey(differing, key)]; by = by_rung)
+    rows = [chosen[key] for key in ordered]
+    n_duplicates = sum((length(labels[key]) - 1 for key in ordered); init = 0)
+    conflicts = [(; read_set_id = key[1], k = key[2], hosts = labels[key],
+                     columns = differing[key])
+                 for key in sort(collect(keys(differing)); by = by_rung)]
     present = Set(key[1] for key in keys(chosen))
     missing_read_sets = sort([rs for rs in registered_read_sets if !(rs in present)])
     unregistered_read_sets = sort(collect(setdiff(present, Set(registered_read_sets))))
-    return (; rows, columns, conflicts, n_duplicates, missing_read_sets,
+    return (; rows, columns, conflicts, n_duplicates, n_unmatched, missing_read_sets,
         unregistered_read_sets)
 end
 
@@ -484,6 +497,7 @@ function combine_hosts(hosts; toy::Bool = false, allow_incomplete::Bool = false,
         collisions = cells_union.collisions, unknown_ids = cells_union.unknown_ids,
         survival_conflicts = survival_union.conflicts,
         n_survival_duplicates = survival_union.n_duplicates,
+        n_survival_unmatched = survival_union.n_unmatched,
         missing_read_sets = missing_sets, unregistered_read_sets = unregistered_sets,
         julia_versions, combiner_git)
 end
@@ -500,7 +514,9 @@ function combine_provenance(result; allow_incomplete::Bool, allow_default_budget
     inputs = [Dict{String, Any}("root" => h.root, "host" => h.provenance["host"],
                   "cell_tasks_only" => h.cell_tasks_only,
                   "n_ignored_rows" => h.n_ignored_rows,
-                  "n_ignored_survival_rows" => h.n_ignored_survival_rows,
+                  "n_ignored_unreadable" => h.n_ignored_unreadable,
+                  "n_survival_rows_without_owner" =>
+                      get(result.n_survival_unmatched, h.label, 0),
                   "mycelia_git_sha" => h.provenance["mycelia_git_sha"],
                   "git_dirty" => h.provenance["git_dirty"],
                   "merge_generated" => get(h.provenance, "generated", nothing),
@@ -515,6 +531,9 @@ function combine_provenance(result; allow_incomplete::Bool, allow_default_budget
     return Dict{String, Any}("generated" => string(Dates.now()),
         "combiner_mycelia_git_sha" => git.sha,
         "combiner_git_dirty" => jsonable(git.dirty), "combiner_host" => gethostname(),
+        # The derived tables are recomputed by this checkout: record whether it is
+        # the grid's own code (a later combiner may legitimately differ).
+        "combiner_matches_grid_sha" => git.sha in result.code.provenance_shas,
         "inputs" => inputs, "toy" => toy,
         "overrides" => Dict("allow_incomplete" => allow_incomplete,
             "allow_default_budget" => allow_default_budget),
