@@ -74,7 +74,7 @@ const CELL_NUMERIC_COLUMNS = Set([
     "quast_min_contig", "NGA50", "genome_fraction", "misassemblies",
     "duplication_ratio", "largest_contig", "N50", "total_length", "quast_contigs",
     "n_corrector_passes", "decode_fraction", "error_rate_estimate_diagnostic",
-    "wall_seconds", "peak_rss_bytes"])
+    "corrector_memory_limit_bytes", "wall_seconds", "peak_rss_bytes"])
 
 """Column types for reading d5_cells.tsv (see the note above); numeric columns are inferred."""
 function cell_column_types()
