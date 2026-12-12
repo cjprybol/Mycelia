@@ -4739,7 +4739,8 @@ function improve_read_likelihood_windowed(read::FASTX.FASTQ.Record, graph, k::In
         calibrated_gap_threshold::Union{Float64, Nothing} = nothing,
         max_window::Int = 500,
         indel_params::Union{Nothing, IndelDecodeParams} = nothing,
-        substitution_error_rate::Union{Nothing, Float64} = nothing)::Tuple{
+        substitution_error_rate::Union{Nothing, Float64} = nothing,
+        skip_demoted_substitution_windows::Bool = false)::Tuple{
         FASTX.FASTQ.Record, Bool}
     record, improved,
     _decoded,
@@ -4752,7 +4753,8 @@ function improve_read_likelihood_windowed(read::FASTX.FASTQ.Record, graph, k::In
         indel_window_sources = indel_window_sources, diagnostics = diagnostics,
         pad = pad, calibrated_gap_threshold = calibrated_gap_threshold,
         max_window = max_window, indel_params = indel_params,
-        substitution_error_rate = substitution_error_rate)
+        substitution_error_rate = substitution_error_rate,
+        skip_demoted_substitution_windows = skip_demoted_substitution_windows)
     return record, improved
 end
 
@@ -4971,6 +4973,7 @@ function improve_read_likelihood_windowed_detail(read::FASTX.FASTQ.Record, graph
         max_window::Int = 500,
         indel_params::Union{Nothing, IndelDecodeParams} = nothing,
         substitution_error_rate::Union{Nothing, Float64} = nothing,
+        skip_demoted_substitution_windows::Bool = false,
         read_improver::F = improve_read_likelihood,
 )::Tuple{FASTX.FASTQ.Record, Bool, Int, Int} where {F}
     _validate_indel_window_sources(
@@ -5016,6 +5019,14 @@ function improve_read_likelihood_windowed_detail(read::FASTX.FASTQ.Record, graph
         win_len = hi - lo + 1
         # A window shorter than k cannot be k-merized (no observations) — skip.
         win_len < k && continue
+        window_source = indel_window_sources === nothing ?
+                        (indel_params === nothing ? :substitution : :raw) :
+                        get(indel_window_sources, w, :substitution)
+        # td-4mbg: on dense passes gated for substitution decode, skip windows
+        # demoted to :substitution while retaining admitted pair-HMM windows.
+        if skip_demoted_substitution_windows && window_source == :substitution
+            continue
+        end
         sub_seq = String(seq_chars[lo:hi])
         sub_qual = String(qual_chars[lo:hi])
         sub_read = FASTX.FASTQ.Record("$(id)_win$(lo)_$(hi)", sub_seq, sub_qual)
@@ -5024,9 +5035,6 @@ function improve_read_likelihood_windowed_detail(read::FASTX.FASTQ.Record, graph
         # endpoint free; the window bounds observation length, while graph density
         # remains an independent frontier-cost driver (td-2rxh). The pair-HMM runs
         # on the short window rather than the full read.
-        window_source = indel_window_sources === nothing ?
-                        (indel_params === nothing ? :substitution : :raw) :
-                        get(indel_window_sources, w, :substitution)
         window_graph = window_source == :cleaned ? cleaned_graph : graph
         window_weighted_graph = window_source == :cleaned ?
                                 cleaned_weighted_graph : weighted_graph
@@ -5830,10 +5838,14 @@ function _improve_read_set_likelihood_impl(
     # hard-window gate (`hard_vertices !== nothing`) — with no gate there is no
     # discrimination signal to act on, so the decode runs as before.
     adaptive_gated = decode_enabled && !indel_admitted &&
-                     isempty(scheduled_window_sources) &&
                      decode_gate_density !== nothing &&
                      hard_vertices !== nothing &&
                      natural_decode_fraction >= decode_gate_density
+    dense_pass_substitution_gated = decode_enabled && indel_admitted &&
+                                    indel_schedule == :frontier_budgeted &&
+                                    decode_gate_density !== nothing &&
+                                    hard_vertices !== nothing &&
+                                    natural_decode_fraction >= decode_gate_density
     low_k_decode_gated = !decode_enabled || adaptive_gated
     pass_decode_off = low_k_decode_gated
 
@@ -5842,12 +5854,14 @@ function _improve_read_set_likelihood_impl(
         for source in values(sources))
     needs_raw_weighted_graph = isempty(scheduled_sources) ||
                                :raw in scheduled_sources ||
-                               :substitution in scheduled_sources
+                               (!dense_pass_substitution_gated &&
+                                :substitution in scheduled_sources)
     # A fully rejected frontier schedule still promises bounded substitution
     # fallback, which needs one raw weighted copy. Honor the configured memory
     # ceiling before allocating it. Explicit :unrestricted semantics and the
     # profile-disabled legacy path bypass this scheduler-specific gate.
     substitution_memory_gated =
+        !pass_decode_off &&
         indel_schedule == :frontier_budgeted &&
         !isempty(scheduled_sources) &&
         needs_raw_weighted_graph &&
@@ -5869,9 +5883,18 @@ function _improve_read_set_likelihood_impl(
                 "this pass (Stage 0 + higher-k rungs recover).")
     end
 
+    _read_has_admitted_indel = i -> begin
+        sources = get(scheduled_window_sources, i, nothing)
+        sources !== nothing &&
+            any(source -> source in _INDEL_ADMITTED_WINDOW_SOURCES,
+                values(sources))
+    end
     # Final per-read skip decision: all reads skip when the pass decode is gated off;
-    # otherwise use the precomputed gate flags.
-    _skip_this_read_at = i -> pass_decode_off || base_skip_flags[i]
+    # on dense passes with some admitted indel windows, skip reads that have no
+    # admitted indel window; otherwise use the precomputed gate flags.
+    _skip_this_read_at = i -> pass_decode_off || base_skip_flags[i] ||
+                              (dense_pass_substitution_gated &&
+                               !_read_has_admitted_indel(i))
 
     # opt1: soft-EM accumulation is now thread-safe — the parallel branch captures
     # each read's per-window staged accumulators into its own sink list (indexed
@@ -6009,6 +6032,7 @@ function _improve_read_set_likelihood_impl(
                             calibrated_gap_threshold = calibrated_gap_threshold,
                             indel_params = effective_indel_params,
                             substitution_error_rate = substitution_error_rate,
+                            skip_demoted_substitution_windows = dense_pass_substitution_gated,
                         ) : improve_read_likelihood(
                             read, decode_graph, k;
                             graph_mode = graph_mode,
@@ -6132,7 +6156,8 @@ function _improve_read_set_likelihood_impl(
                     diagnostics = diag,
                     calibrated_gap_threshold = calibrated_gap_threshold,
                     indel_params = effective_indel_params,
-                    substitution_error_rate = substitution_error_rate) :
+                    substitution_error_rate = substitution_error_rate,
+                    skip_demoted_substitution_windows = dense_pass_substitution_gated) :
                                improve_read_likelihood(
                     read, decode_graph, k; graph_mode = graph_mode,
                     beam_width = beam_width, soft_weights = soft_weights,

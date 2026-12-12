@@ -245,3 +245,321 @@ Test.@testset "td-4mbg: demoted schedule uses the substitution window partition"
     # That is a silent loss of coverage, so fail loudly instead.
     Test.@test partition_differs >= 1
 end
+
+mutable struct _Td4mbgCountingWeightedBuilder
+    calls::Int
+end
+_Td4mbgCountingWeightedBuilder() = _Td4mbgCountingWeightedBuilder(0)
+function (builder::_Td4mbgCountingWeightedBuilder)(graph)
+    builder.calls += 1
+    return Mycelia.build_correction_weighted_graph(graph)
+end
+
+function _td4mbg_debruijn_sequence(k::Int, alphabet::Vector{String})::String
+    n = length(alphabet)
+    a = zeros(Int, k * n)
+    seq = Int[]
+    function db(t::Int, p::Int)
+        if t > k
+            if k % p == 0
+                append!(seq, a[2:(p + 1)])
+            end
+        else
+            a[t + 1] = a[t + 1 - p]
+            db(t + 1, p)
+            for j in (a[t + 1 - p] + 1):(n - 1)
+                a[t + 1] = j
+                db(t + 1, t)
+            end
+        end
+    end
+    db(1, 1)
+    s = join(alphabet[x + 1] for x in seq)
+    return s * s[1:(k - 1)]
+end
+
+function _td4mbg_gc_anchored_sequence(len::Int; seed::Int = 404)::String
+    rng = Random.MersenneTwister(seed)
+    chars = Vector{Char}(undef, len)
+    gc = ('C', 'G')
+    for i in 1:len
+        chars[i] = (i % 4 == 0) ? rand(rng, gc) : rand(rng, _TD4MBG_BASES)
+    end
+    return String(chars)
+end
+
+Test.@testset "td-4mbg: wholly-rejected dense frontier pass obeys adaptive gate" begin
+    k = 3
+    mode = :singlestrand
+    branch_cycle = _td4mbg_debruijn_sequence(k, _TD4MBG_BASES .|> string)
+    branch_seq = first(repeat(branch_cycle, cld(500, length(branch_cycle))), 500)
+    branch_read = FASTX.FASTQ.Record(
+        "dense_branch", branch_seq, String(fill('I', length(branch_seq))))
+    reads = FASTX.FASTQ.Record[branch_read]
+    graph = Mycelia.Rhizomorph.build_qualmer_graph(reads, k; mode = mode)
+    hard_vertices = Set(Mycelia.Rhizomorph.MetaGraphsNext.labels(graph))
+
+    profile = Mycelia.indel_error_profile(:nanopore)
+    params = Mycelia.IndelDecodeParams(
+        profile.base_error_rate, profile.insertion_fraction,
+        profile.deletion_fraction, profile.insertion_extend_probability,
+        profile.deletion_extend_probability, 3, 3, 16)
+
+    # Confirm the fixture's frontier schedule genuinely rejects every window.
+    decision = Mycelia._evaluate_indel_frontier_schedule(
+        reads, graph, k, hard_vertices, Bool[false], params, mode)
+    Test.@test !decision.admitted
+    Test.@test decision.admitted_windows == 0
+    Test.@test decision.rejected_windows >= 1
+
+    # Dense pass with `decode_gate_density = 0.90`: gated OFF cleanly without
+    # allocating a raw weighted graph or running demoted substitution decodes.
+    builder_gated = _Td4mbgCountingWeightedBuilder()
+    tel_gated = Dict{Symbol, Any}()
+    res_gated = Mycelia.improve_read_set_likelihood(
+        reads, graph, k;
+        graph_mode = mode,
+        beam_width = 16,
+        hard_vertices = hard_vertices,
+        windowed_decode = true,
+        decode_gate_density = 0.90,
+        indel_params = params,
+        indel_schedule = :frontier_budgeted,
+        rung_telemetry = tel_gated,
+        weighted_graph_builder = builder_gated,
+    )
+    Test.@test res_gated[5] == true
+    Test.@test res_gated[3] == 1.0
+    Test.@test builder_gated.calls == 0
+    Test.@test tel_gated[:admitted] == false
+    Test.@test tel_gated[:attempted] == 0
+    Test.@test tel_gated[:substitution_decode_memory_gated] == false
+
+    # With adaptive gate disabled (`decode_gate_density = nothing`), the pass still
+    # falls back to bounded substitution decode as before.
+    builder_ungated = _Td4mbgCountingWeightedBuilder()
+    tel_ungated = Dict{Symbol, Any}()
+    res_ungated = Mycelia.improve_read_set_likelihood(
+        reads, graph, k;
+        graph_mode = mode,
+        beam_width = 16,
+        hard_vertices = hard_vertices,
+        windowed_decode = true,
+        decode_gate_density = nothing,
+        indel_params = params,
+        indel_schedule = :frontier_budgeted,
+        rung_telemetry = tel_ungated,
+        weighted_graph_builder = builder_ungated,
+    )
+    Test.@test res_ungated[5] == false
+    Test.@test res_ungated[3] == 0.0
+    Test.@test builder_ungated.calls == 1
+    Test.@test tel_ungated[:admitted] == false
+    Test.@test tel_ungated[:rejected_windows] >= 1
+    Test.@test tel_ungated[:attempted] == 0
+
+    # Adaptive gate preempts the scheduler substitution memory-gate warning on
+    # dense passes so memory fallback isn't misattributed.
+    builder_mem_gated = _Td4mbgCountingWeightedBuilder()
+    tel_mem_gated = Dict{Symbol, Any}()
+    res_mem_gated = Mycelia.improve_read_set_likelihood(
+        reads, graph, k;
+        graph_mode = mode,
+        beam_width = 16,
+        hard_vertices = hard_vertices,
+        windowed_decode = true,
+        decode_gate_density = 0.90,
+        memory_limit = 1,
+        indel_params = params,
+        indel_schedule = :frontier_budgeted,
+        rung_telemetry = tel_mem_gated,
+        weighted_graph_builder = builder_mem_gated,
+    )
+    Test.@test res_mem_gated[5] == true
+    Test.@test tel_mem_gated[:substitution_decode_memory_gated] == false
+    Test.@test builder_mem_gated.calls == 0
+end
+
+Test.@testset "td-4mbg: partially-admitted dense pass runs admitted indel windows only" begin
+    k = 7
+    mode = :doublestrand
+    at_cycle = _td4mbg_debruijn_sequence(k, ["A", "T"])
+    branch_seq = first(repeat(at_cycle, cld(500, length(at_cycle))), 500)
+    linear_seq = _td4mbg_gc_anchored_sequence(80; seed = 707)
+
+    branch_read = FASTX.FASTQ.Record("branch_at", branch_seq, String(fill('I', length(branch_seq))))
+    linear_read = FASTX.FASTQ.Record("linear_gc", linear_seq, String(fill('I', length(linear_seq))))
+    reads = FASTX.FASTQ.Record[branch_read, linear_read]
+
+    graph = Mycelia.Rhizomorph.build_qualmer_graph(reads, k; mode = mode)
+    hard_vertices = Set(Mycelia.Rhizomorph.MetaGraphsNext.labels(graph))
+
+    profile = Mycelia.indel_error_profile(:nanopore)
+    params = Mycelia.IndelDecodeParams(
+        profile.base_error_rate, profile.insertion_fraction,
+        profile.deletion_fraction, profile.insertion_extend_probability,
+        profile.deletion_extend_probability, 3, 3, 16)
+
+    tel_gated = Dict{Symbol, Any}()
+    res_gated = Mycelia.improve_read_set_likelihood(
+        reads, graph, k;
+        graph_mode = mode,
+        beam_width = 16,
+        hard_vertices = hard_vertices,
+        windowed_decode = true,
+        decode_gate_density = 0.90,
+        indel_params = params,
+        indel_schedule = :frontier_budgeted,
+        rung_telemetry = tel_gated,
+    )
+    Test.@test res_gated[5] == false
+    Test.@test tel_gated[:admitted] == true
+    Test.@test tel_gated[:admitted_windows] == 1
+    Test.@test tel_gated[:rejected_windows] == 1
+    Test.@test tel_gated[:attempted] == 1
+    # Wholly-demoted branch_read is skipped; admitted linear_read runs -> 1/2 skipped.
+    Test.@test res_gated[3] == 0.5
+
+    # Parallel branch preserves the exact same gate, telemetry, and sequences.
+    tel_parallel = Dict{Symbol, Any}()
+    res_parallel = Mycelia.improve_read_set_likelihood(
+        reads, graph, k;
+        graph_mode = mode,
+        beam_width = 16,
+        enable_parallel = true,
+        hard_vertices = hard_vertices,
+        windowed_decode = true,
+        decode_gate_density = 0.90,
+        indel_params = params,
+        indel_schedule = :frontier_budgeted,
+        rung_telemetry = tel_parallel,
+    )
+    Test.@test res_parallel[5] == false
+    Test.@test res_parallel[3] == 0.5
+    Test.@test tel_parallel[:attempted] == 1
+    Test.@test [FASTX.sequence(String, r) for r in res_parallel[1]] ==
+               [FASTX.sequence(String, r) for r in res_gated[1]]
+
+    # Without adaptive density gate (`decode_gate_density = nothing`), both reads run.
+    tel_ungated = Dict{Symbol, Any}()
+    res_ungated = Mycelia.improve_read_set_likelihood(
+        reads, graph, k;
+        graph_mode = mode,
+        beam_width = 16,
+        hard_vertices = hard_vertices,
+        windowed_decode = true,
+        decode_gate_density = nothing,
+        indel_params = params,
+        indel_schedule = :frontier_budgeted,
+        rung_telemetry = tel_ungated,
+    )
+    Test.@test res_ungated[5] == false
+    Test.@test res_ungated[3] == 0.0
+    Test.@test tel_ungated[:attempted] == 1
+end
+
+Test.@testset "td-4mbg: mixed-window decode skips demoted windows when enabled" begin
+    rhizomorph = Mycelia.Rhizomorph
+    k = 13
+    mode = :doublestrand
+    fixture = _td4mbg_wide_hard_span_fixture()
+    graph = rhizomorph.build_qualmer_graph(fixture.reads, k; mode = mode)
+    hard_vertices = Mycelia._hard_vertex_set(graph, k)
+    profile = Mycelia.indel_error_profile(:nanopore)
+    params = Mycelia.IndelDecodeParams(
+        profile.base_error_rate, profile.insertion_fraction,
+        profile.deletion_fraction, profile.insertion_extend_probability,
+        profile.deletion_extend_probability, 3, 3, 16)
+
+    tested = false
+    Logging.with_logger(Logging.NullLogger()) do
+        for read in fixture.error_reads
+            indel_windows = Mycelia._hard_window_ranges(
+                read, k, hard_vertices; pad = k, max_window = 500,
+                graph_mode = mode, complete_span = true)
+            length(indel_windows) >= 3 || continue
+
+            # Mixed schedule with a middle demoted window: [raw, substitution, raw].
+            sources = Dict{UnitRange{Int}, Symbol}()
+            for (idx, w) in enumerate(indel_windows)
+                sources[w] = (idx == 2) ? :substitution : :raw
+            end
+            _r_all, _i_all, decoded_all, _d_all =
+                Mycelia.improve_read_likelihood_windowed_detail(
+                    read, graph, k, hard_vertices;
+                    graph_mode = mode, beam_width = 64,
+                    indel_params = params, indel_window_sources = sources,
+                    skip_demoted_substitution_windows = false)
+            _r_skip, _i_skip, decoded_skip, _d_skip =
+                Mycelia.improve_read_likelihood_windowed_detail(
+                    read, graph, k, hard_vertices;
+                    graph_mode = mode, beam_width = 64,
+                    indel_params = params, indel_window_sources = sources,
+                    skip_demoted_substitution_windows = true)
+            expected_all = count(w -> length(w) >= k, indel_windows)
+            Test.@test decoded_all == expected_all
+            Test.@test decoded_skip == expected_all - 1
+
+            # All windows demoted with skipping enabled -> 0 decoded windows.
+            all_demoted = Dict{UnitRange{Int}, Symbol}(
+                w => :substitution for w in indel_windows)
+            rec_none, imp_none, decoded_none, _d_none =
+                Mycelia.improve_read_likelihood_windowed_detail(
+                    read, graph, k, hard_vertices;
+                    graph_mode = mode, beam_width = 64,
+                    indel_params = params, indel_window_sources = all_demoted,
+                    skip_demoted_substitution_windows = true)
+            Test.@test decoded_none == 0
+            Test.@test imp_none == false
+            Test.@test FASTX.sequence(String, rec_none) == FASTX.sequence(String, read)
+            tested = true
+            break
+        end
+    end
+    Test.@test tested
+end
+
+Test.@testset "td-4mbg: selective pass retains demoted substitution windows" begin
+    k = 7
+    mode = :doublestrand
+    at_cycle = _td4mbg_debruijn_sequence(k, ["A", "T"])
+    branch_seq = first(repeat(at_cycle, cld(500, length(at_cycle))), 500)
+    solid_seq = _td4mbg_gc_anchored_sequence(80; seed = 808)
+
+    branch_read = FASTX.FASTQ.Record("hard_branch", branch_seq, String(fill('I', length(branch_seq))))
+    solid_reads = [FASTX.FASTQ.Record("solid_$(i)", solid_seq, String(fill('I', length(solid_seq))))
+                   for i in 1:10]
+    reads = vcat(FASTX.FASTQ.Record[branch_read], solid_reads)
+    graph = Mycelia.Rhizomorph.build_qualmer_graph(reads, k; mode = mode)
+
+    # Mark only A/T branch vertices as hard -> natural_decode_fraction == 1/11 (< 0.90).
+    at_only_graph = Mycelia.Rhizomorph.build_qualmer_graph(
+        FASTX.FASTQ.Record[branch_read], k; mode = mode)
+    hard_vertices = Set(Mycelia.Rhizomorph.MetaGraphsNext.labels(at_only_graph))
+
+    profile = Mycelia.indel_error_profile(:nanopore)
+    params = Mycelia.IndelDecodeParams(
+        profile.base_error_rate, profile.insertion_fraction,
+        profile.deletion_fraction, profile.insertion_extend_probability,
+        profile.deletion_extend_probability, 3, 3, 16)
+
+    builder = _Td4mbgCountingWeightedBuilder()
+    tel = Dict{Symbol, Any}()
+    res = Mycelia.improve_read_set_likelihood(
+        reads, graph, k;
+        graph_mode = mode,
+        beam_width = 16,
+        hard_vertices = hard_vertices,
+        windowed_decode = true,
+        decode_gate_density = 0.90,
+        indel_params = params,
+        indel_schedule = :frontier_budgeted,
+        rung_telemetry = tel,
+        weighted_graph_builder = builder,
+    )
+    Test.@test res[5] == false
+    Test.@test tel[:admitted] == false
+    Test.@test tel[:attempted] == 0
+    Test.@test builder.calls == 1
+    Test.@test res[3] == 10 / 11
+end
