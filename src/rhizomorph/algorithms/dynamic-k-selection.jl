@@ -392,14 +392,19 @@ function _quality_residual_error(reads)::Union{Float64, Nothing}
 end
 
 # Refusal point for k-mer space occupancy (distinct keys over
-# `_dynamic_k_kmer_space`). Measured with the small-k_ref scale model
-# (benchmarking/kmer_space_saturation_probe.jl) as the strand-sensitive occupancy
-# over 4^k at which the estimate first collapsed to exactly 0.0. It is carried
-# over to canonical (reverse-complement class) occupancy, which measures the same
-# collision probability, but has not been re-measured under canonical counting.
-# It guards against the collapse, not against the low bias that grows as
-# occupancy rises below it.
-const _KMER_SPACE_SATURATION_LIMIT = 0.95
+# `_dynamic_k_kmer_space`). Calibrated on Lawrencium via unconfounded fixed-k_ref=13
+# genome-size sweeps (G=20kb..4.6Mb, C=30, e in {0.05, 0.10}, forward and mixed_rc
+# strands) plus canonical scale-model sweeps (benchmarking/kmer_space_saturation_probe.jl):
+# at canonical occupancy ≈ 0.25 (G ≈ 671–700 kb at k_ref=13, matching log_|A|(G/p)),
+# random collisions have already driven total relative bias to ~-46% to -52%, and the
+# previous 0.95 ceiling failed to reject k_ref=9 (occ=0.80, -87% bias) and k_ref=10
+# (occ=0.355, -56% bias). Using the exact binary rational 0.25 (= 1/4) stops saturation
+# before that accelerating tail while keeping small-genome benchmarks unsaturated.
+# Note: even near occupancy ≈ 0, the default solid_min=2 estimator exhibits a ~25–26%
+# low bias at C=30 from recurrent local 1-error k-mers (Palm-Poisson rate lambda_1 =
+# C * (e/3) * (1-e)^(k-1)); raising solid_min=3 removes most of that baseline bias at
+# C >= 30 while keeping solid_min=2 as the backward-compatible default.
+const _KMER_SPACE_SATURATION_LIMIT = 0.25
 
 # k-mer spectrum estimate: genomic k-mer positions (error-free) recur at ~coverage
 # and are "solid" (count >= solid_min); erroneous positions are singletons. The
@@ -486,6 +491,12 @@ function _kmer_spectrum_residual_error(reads, k_ref::Int, solid_min::Int)::Float
     end
     total_occurrences == 0 && return 0.0
     alphabet_size, space = _dynamic_k_kmer_space(character_sequences, k_ref, canonical)
+    if canonical && space <= 0.0
+        throw(ArgumentError(
+            "k-mer space is empty at k_ref=$(k_ref): input contains only N bases " *
+            "(0 valid A/C/G/T bases; space=0 reverse-complement classes), so " *
+            "residual error cannot be estimated."))
+    end
     counted_keys = length(counts) - length(n_keys)
     occupancy = space > 0 ? counted_keys / space : 0.0
     if occupancy >= _KMER_SPACE_SATURATION_LIMIT
@@ -550,10 +561,14 @@ direct callers/tests). Combines two signals and returns the more conservative
 # Throws
 
 `ArgumentError` when observed distinct k-mers occupy at least
-`_KMER_SPACE_SATURATION_LIMIT` (0.95) of the k-mer space. There, unrelated
-loci share k-mers and the estimate collapses toward 0.0. The guard stops that
-collapse; it does not remove the low bias that grows as occupancy rises below
-the limit. The space is `|A|^k_ref`, with the alphabet size `|A|` taken from
+`_KMER_SPACE_SATURATION_LIMIT` (0.25) of the k-mer space, or when a canonical DNA
+read set contains only `N` bases (`space=0`). Above `0.25` occupancy, unrelated
+loci collide and drive severe low bias (measured at ~`-46%` to `-52%` on unconfounded
+`k_ref=13` sweeps before complete collapse toward `0.0` near saturation). Note also
+that near zero occupancy, `solid_min = 2` retains a systematic low bias from
+recurrent 1-error neighbor k-mers (`lambda_1 = C * (e/3) * (1-e)^(k_ref-1)`), which
+mitigates when `solid_min >= 3` at `C >= 30`. The space is `|A|^k_ref`, with the
+alphabet size `|A|` taken from
 the observed characters (case-insensitive), not hard-coded to 4. For DNA read
 sets, which are counted canonically, it is the number of reverse-complement
 classes reachable from the observed bases: `4^k_ref / 2` for odd `k_ref` and

@@ -291,16 +291,49 @@ Test.@testset "Rhizomorph Re-assembly K Selection" begin
         representatives = sort!(collect(classes))
         Test.@test length(representatives) == 512
         # One read per class representative, each read twice so every key is
-        # solid. The first 486 representatives already use all four bases, so
+        # solid. The first 127 representatives already use all four bases, so
         # the space is 512.
         doubled(n) = vcat(representatives[1:n], representatives[1:n])
-        Test.@test Set(Iterators.flatten(representatives[1:486])) ==
+        Test.@test Set(Iterators.flatten(representatives[1:127])) ==
                    Set(['A', 'C', 'G', 'T'])
-        # 486 / 512 = 0.9492 < 0.95: the estimate proceeds.
-        Test.@test R._kmer_spectrum_residual_error(doubled(486), k, 2) == 0.0
-        # 487 / 512 = 0.9512 >= 0.95: refuse.
-        Test.@test_throws ArgumentError R._kmer_spectrum_residual_error(
-            doubled(487), k, 2)
+        # Minor (4): 0.0 is the exact residual error for error-free doubled reads.
+        # Minor (6): 127 / 512 = 0.248046875 < 0.25 proceeds; 128 / 512 === 0.25 throws (>=).
+        Test.@test R._kmer_spectrum_residual_error(doubled(127), k, 2) == 0.0
+        boundary = Test.@test_throws ArgumentError R._kmer_spectrum_residual_error(
+            doubled(128), k, 2)
+        Test.@test occursin("saturat", lowercase(boundary.value.msg))
+        Test.@test occursin("k_ref=5", boundary.value.msg)
+        Test.@test occursin("128 distinct k-mers occupy 0.25", boundary.value.msg)
+        Test.@test occursin("space of 512 (reverse-complement classes)", boundary.value.msg)
+
+        # Minor (2): DNA near the saturation limit (127/512) with additional
+        # distinct N-containing reads must subtract n_keys and still succeed.
+        n_reads = String[]
+        n_prefixes = ["AAAAN", "AAACN", "AAAGN", "AAATN", "AACAN", "AAGAN",
+            "AATAN", "ACAAN", "ACCAN", "ACGAN", "ACTAN", "AGAAN", "AGCAN",
+            "AGGAN", "AGTAN", "ATAAN", "ATCAN", "ATGAN", "ATTAN", "CAAAN"]
+        append!(n_reads, n_prefixes)
+        append!(n_reads, n_prefixes)
+        Test.@test R._kmer_spectrum_residual_error(vcat(doubled(127), n_reads), k, 2) == 0.0
+
+        # Minor (1): on a non-DNA (protein) read set, 'N' (asparagine) stays counted
+        # under strand-sensitive occupancy (guards `canonical &&` in has_n).
+        protein_n = ["MMNN", "MNMN", "MNNM", "NNNN"]
+        protein_saturated = vcat(protein_n, protein_n)
+        prot_err = Test.@test_throws ArgumentError R._kmer_spectrum_residual_error(
+            protein_saturated, 4, 2)
+        Test.@test occursin("saturat", lowercase(prot_err.value.msg))
+        Test.@test occursin("|A|=2", prot_err.value.msg)
+        Test.@test occursin("space of 16 (|A|^k_ref)", prot_err.value.msg)
+        protein_under = vcat(protein_n[1:3], protein_n[1:3])
+        Test.@test R._kmer_spectrum_residual_error(protein_under, 4, 2) == 0.0
+
+        # Minor (3): all-N canonical DNA read set has space=0 and must throw loudly.
+        all_n = ["NNNNNNNNNNNNN", "NNNNNNNNNNNNN"]
+        all_n_err = Test.@test_throws ArgumentError R.estimate_residual_error(
+            all_n; k_ref = 13)
+        Test.@test occursin("only N", all_n_err.value.msg)
+        Test.@test occursin("space=0", all_n_err.value.msg)
     end
 
     Test.@testset "k-mer space counts reverse-complement classes for DNA (td-jkuq)" begin

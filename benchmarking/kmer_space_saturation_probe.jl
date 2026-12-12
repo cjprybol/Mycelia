@@ -78,7 +78,14 @@ function main()
         seen = Set{UInt64}()
         character_sequences = [collect(read) for read in reads]
         for characters in character_sequences
+            has_n = 'N' in characters || 'n' in characters
             for start_index = 1:(length(characters)-k_ref+1)
+                if has_n && any(
+                    c -> c == 'N' || c == 'n',
+                    view(characters, start_index:(start_index + k_ref - 1)),
+                )
+                    continue
+                end
                 push!(
                     seen,
                     Mycelia.Rhizomorph._dynamic_k_canonical_window_hash(
