@@ -145,8 +145,8 @@ const KNOWN_STATUSES = (D5OntAdaptiveGridDriver.STATUS_OK,
 One host's merge output: `merge_provenance.json`, `d5_cells.tsv` (whose columns
 must equal `cell_row_columns()` exactly, so a table from other code is refused,
 and whose statuses must be ones a merge writes) and `d5_survival.tsv` (read
-entirely as text: survival is only compared and copied, never computed on, so
-text equality is the exact test). The root's `run_manifest.json` must record the
+entirely as text: survival is only compared and copied, never computed on; see
+`same_survival_value` for the comparison). The root's `run_manifest.json` must record the
 same mode (`toy`) as this combine: a toy root would otherwise fill full-grid
 cells, or a toy grid pass as a partial full one.
 """
@@ -203,7 +203,7 @@ reported), and count what was ignored. Its survival is kept for comparison
 """
 function restrict_cell_task_host(h, alone_ids)
     h.cell_tasks_only ||
-        return merge(h, (; n_ignored_rows = 0, n_ignored_unreadable = 0))
+        return merge(h, (; n_ignored_rows = 0, ignored_unreadable = String[]))
     owns(id) = !(id in keys(alone_ids)) || alone_ids[id]
     keep(row) = owns(get(row, "cell_id", missing))
     kept = filter(keep, h.cell_rows)
@@ -218,7 +218,7 @@ function restrict_cell_task_host(h, alone_ids)
     provenance = merge(h.provenance, Dict{String, Any}("unreadable_checkpoints" => kept_entries))
     return merge(h, (; cell_rows = kept, provenance,
         n_ignored_rows = count(is_measured, dropped),
-        n_ignored_unreadable = length(ignored_unreadable)))
+        ignored_unreadable = sort(collect(ignored_unreadable))))
 end
 
 # === Union ===
@@ -309,6 +309,7 @@ function union_survival(hosts, registered_read_sets)
     end
     Key = Tuple{String, String}
     chosen = Dict{Key, Dict{String, Any}}()
+    differs(a, b) = [c for c in columns if !same_survival_value(a[c], b[c])]
     labels = Dict{Key, Vector{String}}()
     differing = Dict{Key, Vector{String}}()
     n_unmatched = Dict{String, Int}()
@@ -324,7 +325,7 @@ function union_survival(hosts, registered_read_sets)
             push!(seen, key)
             if haskey(chosen, key)
                 push!(labels[key], h.label)
-                diff = [c for c in columns if !isequal(chosen[key][c], row[c])]
+                diff = differs(chosen[key], row)
                 isempty(diff) || union!(get!(differing, key, String[]), diff)
             elseif h.cell_tasks_only
                 n_unmatched[h.label] = get(n_unmatched, h.label, 0) + 1
@@ -345,13 +346,30 @@ function union_survival(hosts, registered_read_sets)
     rows = [chosen[key] for key in ordered]
     n_duplicates = sum((length(labels[key]) - 1 for key in ordered); init = 0)
     conflicts = [(; read_set_id = key[1], k = key[2], hosts = labels[key],
-                     columns = differing[key])
+                     columns = [c for c in columns if c in differing[key]])
                  for key in sort(collect(keys(differing)); by = by_rung)]
     present = Set(key[1] for key in keys(chosen))
     missing_read_sets = sort([rs for rs in registered_read_sets if !(rs in present)])
     unregistered_read_sets = sort(collect(setdiff(present, Set(registered_read_sets))))
     return (; rows, columns, conflicts, n_duplicates, n_unmatched, missing_read_sets,
         unregistered_read_sets)
+end
+
+"""
+    same_survival_value(a, b) -> Bool
+
+Survival values are text from two hosts. Equal text is equal. Two numbers are
+equal within a relative 1e-9: the float diagnostics (identity mean, error-rate
+estimate, S_hat) are reductions whose last bit can depend on the CPU's vector
+width, while a difference in the reads moves them far more. Anything else
+(missing vs a value, differing words) is a difference.
+"""
+function same_survival_value(a, b)
+    isequal(a, b) && return true
+    (a isa AbstractString && b isa AbstractString) || return false
+    x, y = tryparse(Float64, a), tryparse(Float64, b)
+    (x === nothing || y === nothing) && return false
+    return isapprox(x, y; rtol = 1e-9, atol = 0.0)
 end
 
 # === Verdict ===
@@ -514,7 +532,7 @@ function combine_provenance(result; allow_incomplete::Bool, allow_default_budget
     inputs = [Dict{String, Any}("root" => h.root, "host" => h.provenance["host"],
                   "cell_tasks_only" => h.cell_tasks_only,
                   "n_ignored_rows" => h.n_ignored_rows,
-                  "n_ignored_unreadable" => h.n_ignored_unreadable,
+                  "ignored_unreadable_checkpoints" => h.ignored_unreadable,
                   "n_survival_rows_without_owner" =>
                       get(result.n_survival_unmatched, h.label, 0),
                   "mycelia_git_sha" => h.provenance["mycelia_git_sha"],

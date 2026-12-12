@@ -192,6 +192,7 @@ Test.@testset "D5 cross-host combine" begin
             Test.@test prov["n_survival_identical_duplicates"] == 2
             Test.@test [i["n_cells_contributed"] for i in prov["inputs"]] == [3, 5]
             Test.@test prov["provenance_mycelia_shas"] == [SHA_A]
+            Test.@test prov["combiner_matches_grid_sha"] == true
 
             # The run script's own functions on the in-memory union, written by its
             # own writer, give the same tables the combine recomputed.
@@ -352,10 +353,14 @@ Test.@testset "D5 cross-host combine" begin
         mktempdir() do dir
             # Host B prepared the shared read set itself (it must, to run cell tasks),
             # so it also holds k21 :none rows with other values and its own survival.
+            # Host B also left an unreadable checkpoint (row and entry, as a real
+            # merge writes both) for a cell host A owns.
+            unreadable_k31 = as_dict(D5OntAdaptiveGridDriver.absent_row(k31[1]; phase = :A))
+            unreadable_k31["status"] = D5OntAdaptiveGridDriver.STATUS_UNREADABLE
             ra, rb = two_hosts(dir; cells = expected_ct, a = vcat(rows_a(), rows_b()),
-                b = vcat(iter_rows(), [measured_row(c; nga50 = 1.0) for c in k21]),
+                b = vcat(iter_rows(), [measured_row(c; nga50 = 1.0) for c in k21],
+                    [unreadable_k31]),
                 a_sets = all_sets(expected_ct), b_sets = [(shared_rs, 0.9)])
-            # Host B also left an unreadable checkpoint for a cell host A owns.
             prov_b = JSON.parsefile(joinpath(rb, "merge_provenance.json"))
             prov_b["unreadable_checkpoints"] = [D5OntAdaptiveGridDriver.cell_id(k31[1])]
             D5OntAdaptiveGridDriver.save_json_atomically(
@@ -367,7 +372,8 @@ Test.@testset "D5 cross-host combine" begin
             b_input = prov["inputs"][2]
             Test.@test b_input["cell_tasks_only"] == true
             Test.@test b_input["n_ignored_rows"] == 3
-            Test.@test b_input["n_ignored_unreadable"] == 1
+            Test.@test b_input["ignored_unreadable_checkpoints"] ==
+                       [D5OntAdaptiveGridDriver.cell_id(k31[1])]
             Test.@test prov["n_unreadable"] == 0
             # Its survival matched the owner's: compared, counted, not a source.
             Test.@test b_input["n_survival_rows_without_owner"] == 0
@@ -394,6 +400,22 @@ Test.@testset "D5 cross-host combine" begin
             Test.@test any(r -> occursin("survival row(s) differ", r),
                 prov["blocking_reasons"])
             Test.@test all(c -> length(c["hosts"]) == 2, prov["survival_conflicts"])
+        end
+        mktempdir() do dir
+            # An unreadable checkpoint for a cell the cell-task host DOES own counts.
+            lost = as_dict(D5OntAdaptiveGridDriver.absent_row(iters[3]; phase = :A))
+            lost["status"] = D5OntAdaptiveGridDriver.STATUS_UNREADABLE
+            ra, rb = two_hosts(dir; cells = expected_ct, a = vcat(rows_a(), rows_b()),
+                b = vcat(iter_rows()[1:2], [lost]), a_sets = all_sets(expected_ct))
+            prov_b = JSON.parsefile(joinpath(rb, "merge_provenance.json"))
+            prov_b["unreadable_checkpoints"] = [D5OntAdaptiveGridDriver.cell_id(iters[3])]
+            D5OntAdaptiveGridDriver.save_json_atomically(
+                joinpath(rb, "merge_provenance.json"), prov_b)
+            Test.@test run_combine(dir, ra; flags = ["--cell-tasks-only", rb],
+                stub = expected_ct) == 3
+            prov = provenance(dir)
+            Test.@test prov["n_unreadable"] == 1
+            Test.@test isempty(prov["inputs"][2]["ignored_unreadable_checkpoints"])
         end
         mktempdir() do dir
             # Survival only the cell-task host has is never a source.
@@ -476,6 +498,20 @@ Test.@testset "D5 cross-host combine" begin
         end
     end
 
+    Test.@testset "survival: last-bit float differences are not conflicts" begin
+        mktempdir() do dir
+            ra, rb = two_hosts(dir; b_sets = [(shared_rs, nextfloat(0.9))])
+            Test.@test run_combine(dir, ra, rb) == 0
+            prov = provenance(dir)
+            Test.@test isempty(prov["survival_conflicts"])
+            Test.@test prov["n_survival_identical_duplicates"] == 2
+        end
+        Test.@test same_survival_value("0.9", "0.9000000000000001")
+        Test.@test !same_survival_value("0.9", "0.85")
+        Test.@test !same_survival_value("0.9", missing)
+        Test.@test !same_survival_value("defined", "undefined")
+    end
+
     Test.@testset "survival: three hosts, one differs" begin
         mktempdir() do dir
             ra, rb = two_hosts(dir)
@@ -536,7 +572,8 @@ Test.@testset "D5 cross-host combine" begin
             Test.@test run_combine(dir, ra, rb; git = (; sha = SHA_B, dirty = false)) == 0
             Test.@test provenance(dir)["combiner_matches_grid_sha"] == false
         end
-        mktempdir() do dir
+        # The failure injection relies on file permissions, which root ignores.
+        ccall(:getuid, Cuint, ()) == 0 || mktempdir() do dir
             # A rerun that fails part-way leaves no earlier verdict next to new tables.
             ra, rb = two_hosts(dir)
             Test.@test run_combine(dir, ra, rb) == 0
