@@ -2598,11 +2598,12 @@ function mycelia_iterative_assemble(input_fastq::String;
                 println("Graph built: $num_kmers unique k-mers")
             end
 
-            # Check memory usage
+            # Check memory usage. Always reported: a ladder cut short by the memory
+            # limit changes the correction (fewer rungs, or none), and callers such
+            # as assemble_genome run the corrector with verbose = false.
             if !check_memory_limits(graph, memory_limit)
-                if verbose
-                    println("Memory limit reached. Stopping at k=$k")
-                end
+                @warn "iterative corrector: the memory limit stopped the k-ladder" k memory_limit estimated_bytes = estimate_memory_usage(
+                    num_kmers, k)
                 break
             end
 

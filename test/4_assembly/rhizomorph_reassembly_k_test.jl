@@ -175,6 +175,60 @@ Test.@testset "Rhizomorph Re-assembly K Selection" begin
         Test.@test Mycelia.Rhizomorph.AssemblyConfig(; k = 21).reassembly_k_policy == :connectivity
     end
 
+    Test.@testset "corrector_memory_limit reaches the corrector (td-yddpr.5)" begin
+        # Validation: positive bytes or nothing; stored as Int.
+        Test.@test Mycelia.Rhizomorph.AssemblyConfig(; k = 21).corrector_memory_limit ===
+                   nothing
+        cfg = Mycelia.Rhizomorph.AssemblyConfig(; k = 21, corrector = :iterative,
+            corrector_memory_limit = Int32(5_000))
+        Test.@test cfg.corrector_memory_limit === 5_000
+        for bad in (0, -1, true, typemax(UInt64))
+            err = try
+                Mycelia.Rhizomorph.AssemblyConfig(; k = 21, corrector = :iterative,
+                    corrector_memory_limit = bad)
+                nothing
+            catch e
+                e
+            end
+            Test.@test err isa ErrorException
+            Test.@test occursin("corrector_memory_limit must be a positive number of bytes",
+                sprint(showerror, err))
+        end
+        Test.@test_logs (:warn, r"corrector_memory_limit is only used when corrector=:iterative") Mycelia.Rhizomorph.AssemblyConfig(;
+            k = 21, corrector_memory_limit = 10^9)
+
+        # Forwarding: the default budget runs the ladder; a 1-byte budget fits no
+        # graph, so the corrector stops (with a warning) before its first pass and
+        # refuses to return an uncorrected result. Only a forwarded budget can
+        # produce that difference.
+        thin = _rk_n10[1:max(1, length(_rk_n10) ÷ 3)]
+        recs = [FASTX.FASTQ.Record("m$i", s, repeat("5", length(s)))
+                for (i, s) in enumerate(thin)]
+        common = (; k = 21, corrector = :iterative, strategy = :scalable,
+            sequencing_tech = :nanopore, verbose = false, reassembly_k_policy = :fixed)
+        default_asm = Mycelia.Rhizomorph.assemble_genome(recs; common...)
+        Test.@test default_asm.assembly_stats["corrector_memory_limit"] === nothing
+        Test.@test length(default_asm.assembly_stats["decode_fraction_per_pass"]) >= 1
+        # The call throws, so its logs are captured with a TestLogger (`@test_logs`
+        # never checks logs when the expression throws).
+        logger = Test.TestLogger()
+        starved = Base.CoreLogging.with_logger(logger) do
+            try
+                Mycelia.Rhizomorph.assemble_genome(recs; common...,
+                    corrector_memory_limit = 1)
+                nothing
+            catch e
+                sprint(showerror, e)
+            end
+        end
+        Test.@test starved !== nothing
+        Test.@test occursin("no correction pass completed at k=", starved)
+        Test.@test occursin("memory limit", starved)
+        Test.@test any(r -> r.level == Base.CoreLogging.Warn &&
+                                occursin("memory limit stopped the k-ladder", string(r.message)),
+            logger.logs)
+    end
+
     Test.@testset "genome-size-aware uniqueness floor (td-jt7r)" begin
         R = Mycelia.Rhizomorph
         # A multi-kb genome's distinct k-mer set exceeds the 7-mer space (4^7=16384),

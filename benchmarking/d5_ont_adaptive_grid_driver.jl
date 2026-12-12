@@ -610,6 +610,7 @@ function cell_row(cell, context; phase::Symbol, status::AbstractString,
         corrected_survival_status = missing, n_corrector_passes = missing,
         decode_fraction = missing, decode_fraction_per_pass = missing,
         skip_fraction_per_pass = missing, memory_gated_per_pass = missing,
+        corrector_memory_limit_bytes = missing, corrector_memory_limit_source = missing,
         wall_seconds = missing, peak_rss_bytes = missing, peak_rss_method = missing,
         error_message = missing)
     rs = read_set_of(cell)
@@ -634,7 +635,8 @@ function cell_row(cell, context; phase::Symbol, status::AbstractString,
         n_contigs, contigs_ge_min, quast_min_contig, metric_values...,
         nga50_status, corrected_survival_status, n_corrector_passes,
         decode_fraction, decode_fraction_per_pass, skip_fraction_per_pass,
-        memory_gated_per_pass, status = String(status),
+        memory_gated_per_pass, corrector_memory_limit_bytes,
+        corrector_memory_limit_source, status = String(status),
         error_rate_estimate_diagnostic = context.error_rate_estimate_diagnostic,
         wall_seconds, peak_rss_bytes, peak_rss_method, error_message,
         mycelia_git_sha = context.mycelia_git_sha, git_dirty = context.git_dirty,
@@ -676,7 +678,8 @@ end
 const CLI_VALUE_FLAGS = ("--phase", "--read-set-index", "--cell-index", "--tau",
     "--tau-hat", "--output-dir", "--tmp-dir")
 const CLI_SWITCHES = ("--list", "--toy", "--allow-sha-mismatch", "--replan",
-    "--allow-incomplete", "--allow-mixed-code", "--skip-iterative")
+    "--allow-incomplete", "--allow-mixed-code", "--allow-default-budget",
+    "--skip-iterative")
 
 """
     parse_cli(args) -> NamedTuple
@@ -692,7 +695,9 @@ from the manifest, dirty or unreadable git state), `--allow-mixed-code` (merge:
 publish rows written at more than one SHA or from an unclean tree),
 `--replan` (Phase B: recompute cells checkpointed under a different tau) and
 `--allow-incomplete` (merge: publish even when registered cells are absent,
-unreadable or retryable; never waives mixed tau). Unknown arguments are errors.
+unreadable or retryable; never waives mixed tau), `--allow-default-budget` (merge:
+publish a full grid whose :iterative rows ran without a corrector memory budget).
+Unknown arguments are errors.
 Phase B refuses to run without tau: the grid never chooses tau itself.
 """
 function parse_cli(args::AbstractVector{<:AbstractString})
@@ -762,7 +767,8 @@ function parse_cli(args::AbstractVector{<:AbstractString})
         output_dir = path_value("--output-dir"), tmp_dir = path_value("--tmp-dir"),
         allow_sha_mismatch = "--allow-sha-mismatch" in args,
         replan = "--replan" in args, allow_incomplete = "--allow-incomplete" in args,
-        allow_mixed_code = "--allow-mixed-code" in args)
+        allow_mixed_code = "--allow-mixed-code" in args,
+        allow_default_budget = "--allow-default-budget" in args)
 end
 
 end # module
