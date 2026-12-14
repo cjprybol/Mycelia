@@ -47,6 +47,7 @@ import DataFrames
 import Dates
 import FASTX
 import JSON
+import Logging
 import Mycelia
 import Statistics
 
@@ -54,6 +55,42 @@ include(joinpath(@__DIR__, "d5_ont_adaptive_grid_driver.jl"))
 import .D5OntAdaptiveGridDriver
 
 const QUAST_THREADS = 2
+
+# === Progress output ===
+#
+# Julia holds stdout and stderr in a buffer when they are redirected to a file
+# (sbatch --output, `> log`, a tmux wrapper) and writes it out only at exit, so a
+# 30-hour :iterative cell would show nothing in its log until it ended. Progress
+# lines go through `say` and log records through `FlushingLogger`; both flush.
+
+"""
+`println` then `flush`, so the line reaches a redirected log while the run is
+still going.
+"""
+say(io::IO, xs...) = (println(io, xs...); flush(io); nothing)
+say(xs...) = say(stdout, xs...)
+
+"""
+Wraps a logger and flushes `stream` after every record, so `@info` / `@warn`
+from the runner and from Mycelia reach a redirected log as they happen.
+"""
+struct FlushingLogger <: Logging.AbstractLogger
+    inner::Logging.AbstractLogger
+    stream::IO
+end
+function Logging.handle_message(logger::FlushingLogger, args...; kwargs...)
+    Logging.handle_message(logger.inner, args...; kwargs...)
+    flush(logger.stream)
+    return nothing
+end
+Logging.shouldlog(logger::FlushingLogger, args...) = Logging.shouldlog(logger.inner, args...)
+Logging.min_enabled_level(logger::FlushingLogger) = Logging.min_enabled_level(logger.inner)
+Logging.catch_exceptions(logger::FlushingLogger) = Logging.catch_exceptions(logger.inner)
+
+"""A ConsoleLogger on `stream` that flushes `stream`: one stream, so they cannot differ."""
+function FlushingLogger(stream::IO; level::Logging.LogLevel = Logging.Info)
+    FlushingLogger(Logging.ConsoleLogger(stream, level), stream)
+end
 
 # === Provenance ===
 
@@ -616,16 +653,18 @@ function run_or_resume(f, root, cell, context; phase::Symbol,
            !(prior["status"] in D5OntAdaptiveGridDriver.RETRYABLE_STATUSES)
             why = stale(prior)
             if why === nothing
-                println("  cached  $(D5OntAdaptiveGridDriver.cell_id(cell)): $(prior["status"])")
+                say("  cached  $(D5OntAdaptiveGridDriver.cell_id(cell)): $(prior["status"])")
                 return prior["status"]
             end
             replan ||
                 error("$(why) Pass --replan to recompute it, or use a fresh output root.")
-            println("  replan  $(D5OntAdaptiveGridDriver.cell_id(cell)): $(why)")
+            say("  replan  $(D5OntAdaptiveGridDriver.cell_id(cell)): $(why)")
         end
     end
     cell_dir = dirname(ckpt)
     isdir(cell_dir) && rm(cell_dir; recursive = true)
+    # A start line, so a long or stuck cell is named in the log while it runs.
+    say("  start  $(D5OntAdaptiveGridDriver.cell_id(cell))  $(Dates.now())")
     row = try
         f(cell_dir)
     catch e
@@ -636,7 +675,7 @@ function run_or_resume(f, root, cell, context; phase::Symbol,
             error_message = first(sprint(showerror, e), 2000), error_kwargs...)
     end
     D5OntAdaptiveGridDriver.save_json_atomically(ckpt, D5OntAdaptiveGridDriver.row_to_json(row))
-    println("  $(row.status)  $(row.cell_id)  nga50_status=$(row.nga50_status) " *
+    say("  $(row.status)  $(row.cell_id)  nga50_status=$(row.nga50_status) " *
             "NGA50=$(row.NGA50) GF=$(row.genome_fraction)")
     return row.status
 end
@@ -695,14 +734,14 @@ function run_phase_a(cli, root)
     cli.cell_index === nothing || return [run_cell_task(cli, root, base, budget)]
     statuses = String[]
     for rs in read_sets_for(cli)
-        println("=== read set $(D5OntAdaptiveGridDriver.read_set_id(rs)) ===")
+        say("=== read set $(D5OntAdaptiveGridDriver.read_set_id(rs)) ===")
         ref = prepare_reference(rs.organism, joinpath(root, "refs"))
         prepared = prepare_read_set(rs, ref, root)
         context = cell_context(prepared.meta, base)
         cells = D5OntAdaptiveGridDriver.read_set_task_cells(rs; cli.toy,
             cli.skip_iterative)
         for c in setdiff(phase_cells(rs, :A, cli.toy), cells)
-            println("  deferred  $(D5OntAdaptiveGridDriver.cell_id(c)): cell task")
+            say("  deferred  $(D5OntAdaptiveGridDriver.cell_id(c)): cell task")
         end
         for cell in cells
             push!(statuses, run_phase_a_cell(root, cell, prepared, ref, context, budget))
@@ -736,7 +775,7 @@ function run_cell_task(cli, root, base, budget)
     cell = select_cell(cli)
     rs = D5OntAdaptiveGridDriver.read_set_of(cell)
     rs_id = D5OntAdaptiveGridDriver.read_set_id(rs)
-    println("=== cell $(D5OntAdaptiveGridDriver.cell_id(cell)) (read set $(rs_id)) ===")
+    say("=== cell $(D5OntAdaptiveGridDriver.cell_id(cell)) (read set $(rs_id)) ===")
     prepared = load_prepared_read_set(rs, root)
     if prepared === nothing
         rs_index = findfirst(==(rs), selected_read_sets(cli.toy)) - 1
@@ -1081,7 +1120,7 @@ function run_merge(cli, root)
             "invocation" => "julia --project=. benchmarking/d5_ont_adaptive_grid_run.jl " *
                             join(ARGS, " ")))
     n_ok = count(isequal("ok"), cells.status)
-    println("merged $(DataFrames.nrow(cells)) rows ($(n_ok) ok) into $(root); " *
+    say("merged $(DataFrames.nrow(cells)) rows ($(n_ok) ok) into $(root); " *
             "corrected-survival failed $(p.n_corrected_survival_failed), unavailable " *
             "$(p.n_corrected_survival_unavailable)")
     v.waived > 0 &&
@@ -1322,8 +1361,9 @@ function temp_root_for(cli, root::AbstractString; kwargs...)
 end
 
 if abspath(PROGRAM_FILE) == @__FILE__
+    Logging.global_logger(FlushingLogger(stderr))
     cli = D5OntAdaptiveGridDriver.parse_cli(ARGS)
-    println("=== D5 grid runner: phase $(cli.phase)$(cli.toy ? " (toy)" : "")  $(Dates.now()) ===")
+    say("=== D5 grid runner: phase $(cli.phase)$(cli.toy ? " (toy)" : "")  $(Dates.now()) ===")
     if cli.phase === :list
         print_counts(cli.toy)
     else
@@ -1336,7 +1376,7 @@ if abspath(PROGRAM_FILE) == @__FILE__
         # The corrector's temp roots follow TMPDIR, not --output-dir. Resolve, check
         # and pin it on EVERY assembling invocation (sbatch, login node, Lovelace).
         tmp = temp_root_for(cli, root)
-        tmp === nothing || println("temp root: ", tmp)
+        tmp === nothing || say("temp root: ", tmp)
         # Cell failures are caught and checkpointed as rows, so the process would
         # otherwise end normally. Exit non-zero whenever a resubmit is needed, so
         # SLURM shows FAILED and the operator sees it.
@@ -1348,12 +1388,12 @@ if abspath(PROGRAM_FILE) == @__FILE__
             run_merge(cli, root)
         end
         if n_retry > 0
-            println("=== $(n_retry) problem(s): ",
+            say("=== $(n_retry) problem(s): ",
                 cli.phase === :merge ? "see merge_provenance.json" :
                 "cells need a resubmit of this index",
                 "; exiting 3  $(Dates.now()) ===")
             exit(3)
         end
     end
-    println("=== done $(Dates.now()) ===")
+    say("=== done $(Dates.now()) ===")
 end
