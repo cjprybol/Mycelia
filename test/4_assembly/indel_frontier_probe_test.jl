@@ -3440,3 +3440,30 @@ Test.@testset "Corrector graphs share no evidence containers (lower-bound premis
         Test.@test references == distinct
     end
 end
+
+Test.@testset "_indel_frontier_edge_strands returns one pair per edge (td-twmi)" begin
+    # The resolver used to collect a Set that could only ever hold one pair.
+    # Pin each branch (weighted, evidence-bearing, fallback) so dropping the
+    # Set changes nothing. The Reverse-only evidence edge is the case that
+    # distinguishes the evidence branch from the Forward fallback (td-tg05).
+    forward = Mycelia.Rhizomorph.Forward
+    reverse = Mycelia.Rhizomorph.Reverse
+    weighted = Mycelia.Rhizomorph.StrandWeightedEdgeData(1.0, forward, reverse)
+    Test.@test Mycelia._indel_frontier_edge_strands(weighted) == [(forward, reverse)]
+
+    reverse_only = Mycelia.Rhizomorph.KmerEdgeData()
+    Mycelia.Rhizomorph.add_evidence!(reverse_only, "d", "o",
+        Mycelia.Rhizomorph.EdgeEvidenceEntry(1, 2, reverse))
+    Test.@test Mycelia._indel_frontier_edge_strands(reverse_only) == [(reverse, reverse)]
+
+    both_strands = Mycelia.Rhizomorph.KmerEdgeData()
+    Mycelia.Rhizomorph.add_evidence!(both_strands, "d", "o1",
+        Mycelia.Rhizomorph.EdgeEvidenceEntry(1, 2, reverse))
+    Mycelia.Rhizomorph.add_evidence!(both_strands, "d", "o2",
+        Mycelia.Rhizomorph.EdgeEvidenceEntry(1, 2, forward))
+    Test.@test Mycelia._indel_frontier_edge_strands(both_strands) == [(forward, forward)]
+
+    Test.@test Mycelia._indel_frontier_edge_strands(
+        Mycelia.Rhizomorph.KmerEdgeData()) == [(forward, forward)]
+    Test.@test Mycelia._indel_frontier_edge_strands(nothing) == [(forward, forward)]
+end

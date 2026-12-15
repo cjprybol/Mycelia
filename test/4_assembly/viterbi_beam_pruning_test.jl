@@ -15,6 +15,7 @@ import BioSequences
 import FASTX
 import Kmers
 import Mycelia
+import StableRNGs
 import Test
 
 function beam_decoded_label_strings(
@@ -204,6 +205,47 @@ Test.@testset "Viterbi corrector beam pruning (td-63qy)" begin
 
         kept1, _ = Mycelia._prune_correction_beam(scores, predecessors, 1)
         Test.@test Set(keys(kept1)) == Set([:best])
+    end
+
+    Test.@testset "_beam_ranked_pairs matches the hash-in-comparator order (td-twmi)" begin
+        # The ranking now hashes each state once instead of inside the sort
+        # comparator. Decoder output depends on which states survive a prune and
+        # on their order, so the new ranking must equal the old expression
+        # exactly, including on tied scores where `hash(state)` decides.
+        reference_rank(scores) = sort!(
+            collect(scores); by = kv -> (last(kv), hash(first(kv))), rev = true)
+        kmers = [Kmers.DNAKmer{5}(join(rand(StableRNGs.StableRNG(seed), "ACGT", 5)))
+                 for seed in 1:40]
+        strands = (Mycelia.Rhizomorph.Forward, Mycelia.Rhizomorph.Reverse)
+        rng = StableRNGs.StableRNG(7)
+        for trial in 1:25
+            scores = Dict{Mycelia._IndelFrontierCell{eltype(kmers)}, Float64}()
+            for kmer in kmers, strand in strands, phase in (:M, :I, :D)
+                # Few distinct scores, so many ties are broken by the hash.
+                scores[Mycelia._IndelFrontierCell(kmer, strand, phase,
+                    rand(rng, -2:2), rand(rng, 0:2))] = Float64(rand(rng, -3:0))
+            end
+            Test.@test Mycelia._beam_ranked_pairs(scores) == reference_rank(scores)
+
+            width = rand(rng, 1:length(scores))
+            expected_kept = Set(first(kv) for kv in Iterators.take(
+                reference_rank(scores), width))
+            pruned = Mycelia._beam_prune_layer!(copy(scores), width)
+            Test.@test Set(keys(pruned)) == expected_kept
+            Test.@test all(pruned[state] == scores[state] for state in keys(pruned))
+
+            predecessors = Dict(state => state for state in keys(scores))
+            kept, kept_pred = Mycelia._prune_correction_beam(
+                scores, predecessors, width)
+            Test.@test Set(keys(kept)) == expected_kept
+            Test.@test Set(keys(kept_pred)) == expected_kept
+            Test.@test all(kept_pred[state] == predecessors[state]
+            for state in keys(kept_pred))
+        end
+        Test.@test isempty(Mycelia._beam_ranked_pairs(Dict{Symbol, Float64}()))
+        special = Dict(:a => NaN, :b => -Inf, :c => 0.0, :d => -0.0,
+            :e => -Inf, :f => NaN, :g => 1.0)
+        Test.@test isequal(Mycelia._beam_ranked_pairs(special), reference_rank(special))
     end
 
     Test.@testset "explicit beam_width override forces exact on the decoder entry" begin
