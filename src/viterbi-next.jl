@@ -1194,6 +1194,19 @@ function _call_viterbi_emission_logp(
     end
 end
 
+# Entries of `scores` ranked by score descending, ties broken by `hash(state)`
+# descending: the same order as
+# `sort!(collect(scores); by = kv -> (last(kv), hash(first(kv))), rev = true)`,
+# but each state is hashed once instead of inside the comparator. Decoder states
+# are plain structs, so `hash` takes the generic `objectid` path; calling it per
+# comparison repeated it O(log n) times per state and was the largest non-GC cost
+# in a profile of the indel decode (td-twmi, 2026-12-15).
+function _beam_ranked_pairs(scores::Dict{S, Float64})::Vector{Pair{S, Float64}} where {S}
+    entries = collect(scores)
+    rank_keys = Tuple{Float64, UInt}[(last(kv), hash(first(kv))) for kv in entries]
+    return entries[sortperm(rank_keys; rev = true)]
+end
+
 # Keep only the `beam_width` highest-scoring states, pruning the score and
 # predecessor dicts in lockstep so path reconstruction stays consistent. States
 # are ranked by score descending; score ties are broken by `hash(state)` for a
@@ -1204,7 +1217,7 @@ function _prune_correction_beam(
         predecessors::Dict{S, S},
         beam_width::Int
 )::Tuple{Dict{S, Float64}, Dict{S, S}} where {S}
-    ordered = sort!(collect(scores); by = kv -> (last(kv), hash(first(kv))), rev = true)
+    ordered = _beam_ranked_pairs(scores)
     kept = Dict{S, Float64}()
     kept_predecessors = Dict{S, S}()
     for (state, score) in Iterators.take(ordered, beam_width)
@@ -1664,7 +1677,7 @@ end
 # `_prune_correction_beam` but for a single phase layer of the pair-HMM.
 function _beam_prune_layer!(scores::Dict{S, Float64}, beam_width::Int) where {S}
     length(scores) <= beam_width && return scores
-    ordered = sort!(collect(scores); by = kv -> (last(kv), hash(first(kv))), rev = true)
+    ordered = _beam_ranked_pairs(scores)
     keep = Set{S}(first(kv) for kv in Iterators.take(ordered, beam_width))
     for state in collect(keys(scores))
         state in keep || delete!(scores, state)
@@ -2138,24 +2151,24 @@ end
 function _indel_frontier_edge_strands(
         edge_data::Any
 )::Vector{Tuple{Rhizomorph.StrandOrientation, Rhizomorph.StrandOrientation}}
-    strand_pairs = Set{
-        Tuple{Rhizomorph.StrandOrientation, Rhizomorph.StrandOrientation}
-    }()
+    # Every branch yields exactly one strand pair, so the pair goes straight
+    # into a one-element vector. (A Set here cost four extra heap objects per
+    # edge on every successor-index build; td-twmi.)
     if edge_data isa Rhizomorph.StrandWeightedEdgeData
-        push!(strand_pairs, (
+        pair = (
             Rhizomorph._normalize_strand(edge_data.src_strand),
             Rhizomorph._normalize_strand(edge_data.dst_strand),
-        ))
+        )
     elseif hasproperty(edge_data, :evidence)
         # One strand per edge, resolved exactly as weighted_graph_from_rhizomorph
         # does, so the probe admits only cells the decoder can reach (td-tg05).
         strand = Rhizomorph._normalize_strand(Rhizomorph.preferred_evidence_strand(
             getproperty(edge_data, :evidence); default = Rhizomorph.Forward))
-        push!(strand_pairs, (strand, strand))
+        pair = (strand, strand)
+    else
+        pair = (Rhizomorph.Forward, Rhizomorph.Forward)
     end
-    isempty(strand_pairs) && push!(
-        strand_pairs, (Rhizomorph.Forward, Rhizomorph.Forward))
-    return collect(strand_pairs)
+    return [pair]
 end
 
 function _indel_frontier_successor_index(

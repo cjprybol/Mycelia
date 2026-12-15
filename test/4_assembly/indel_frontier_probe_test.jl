@@ -3440,3 +3440,14 @@ Test.@testset "Corrector graphs share no evidence containers (lower-bound premis
         Test.@test references == distinct
     end
 end
+
+Test.@testset "_indel_frontier_edge_strands returns one pair per edge (td-twmi)" begin
+    # The resolver used to collect a Set that could only ever hold one pair.
+    # Pin the result for each edge-data shape so dropping the Set changes nothing.
+    forward = Mycelia.Rhizomorph.Forward
+    reverse = Mycelia.Rhizomorph.Reverse
+    weighted = Mycelia.Rhizomorph.StrandWeightedEdgeData(1.0, forward, reverse)
+    Test.@test Mycelia._indel_frontier_edge_strands(weighted) == [(forward, reverse)]
+    Test.@test Mycelia._indel_frontier_edge_strands(nothing) == [(forward, forward)]
+    Test.@test Mycelia._indel_frontier_edge_strands(1.0) == [(forward, forward)]
+end
