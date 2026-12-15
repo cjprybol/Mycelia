@@ -557,6 +557,9 @@ function _build_qualmer_graph_core(
         end
     end
 
+    # :compact: O(1) amortized insertions while this build holds the index.
+    index_table = _compact_begin_index!(storage)
+
     # Process each record
     for record in records
         observation_id = String(split(FASTX.identifier(record), ' ')[1])
@@ -634,6 +637,7 @@ function _build_qualmer_graph_core(
         end
     end
 
+    _compact_end_index!(index_table)
     return graph
 end
 
@@ -758,6 +762,9 @@ function add_observations_to_graph!(
         error("Unsupported k-mer type in graph: $KmerType")
     end
 
+    # :compact: O(1) amortized insertions while this call holds the index.
+    index_table = is_quality_aware ? _compact_begin_index!(qualmer_storage) : nothing
+
     # Process each record
     for record in records
         observation_id = String(split(FASTX.identifier(record), ' ')[1])
@@ -829,6 +836,7 @@ function add_observations_to_graph!(
         end
     end
 
+    _compact_end_index!(index_table)
     return graph
 end
 
@@ -1155,6 +1163,9 @@ function _convert_to_doublestrand(singlestrand_graph; consume_input::Bool)
         weight_function = compute_edge_weight
     )
 
+    # :compact: O(1) amortized insertions while this conversion holds the index.
+    index_table = _compact_begin_index!(first_vertex)
+
     # Add all forward vertices with copied evidence containers, so merging
     # reverse-complement evidence below never mutates the input graph (unless the
     # caller consumes the input, which then shares its Sets with the result).
@@ -1262,6 +1273,7 @@ function _convert_to_doublestrand(singlestrand_graph; consume_input::Bool)
         end
     end
 
+    _compact_end_index!(index_table)
     return doublestrand_graph
 end
 
@@ -1334,6 +1346,9 @@ function convert_to_canonical(singlestrand_graph)
         edge_data_type = EdgeDataType,
         weight_function = compute_edge_weight
     )
+
+    # :compact: O(1) amortized insertions while this conversion holds the index.
+    index_table = _compact_begin_index!(first_vertex)
 
     # Track which k-mers we've already processed
     processed = Set{KmerType}()
@@ -1452,6 +1467,7 @@ function convert_to_canonical(singlestrand_graph)
         end
     end
 
+    _compact_end_index!(index_table)
     return canonical_graph
 end
 
@@ -1502,6 +1518,9 @@ function convert_to_singlestrand(doublestrand_graph)
         graph_data = "Singlestrand graph (unfolded from canonical)",
         weight_function = compute_edge_weight
     )
+
+    # :compact: O(1) amortized insertions while this conversion holds the index.
+    index_table = _compact_begin_index!(first_vertex)
 
     # Process each canonical k-mer
     for canon_kmer in MetaGraphsNext.labels(doublestrand_graph)
@@ -1601,6 +1620,7 @@ function convert_to_singlestrand(doublestrand_graph)
         end
     end
 
+    _compact_end_index!(index_table)
     return singlestrand_graph
 end
 

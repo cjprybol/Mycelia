@@ -109,6 +109,17 @@ Test.@testset "compact qualmer profile: :iterative corrector output matches :ful
         end
         Test.@test !isempty(full.result.contigs)
 
+        # Prove each run used its profile. The contigs come from the corrector's
+        # final-pass graph when it is reused, so with reuse the result graph's
+        # vertex type is the type the corrector built.
+        Test.@test full_stats["reassembly_graph_reused"] == true
+        Test.@test compact_stats["reassembly_graph_reused"] == true
+        vertex_type(result) = valtype(result.graph.vertex_properties).parameters[2]
+        Test.@test full.result.graph !== nothing
+        Test.@test compact.result.graph !== nothing
+        Test.@test vertex_type(full.result) <: Mycelia.Rhizomorph.QualmerVertexData
+        Test.@test vertex_type(compact.result) <: Mycelia.Rhizomorph.CompactQualmerVertexData
+
         # The comparison is meaningful only where :full reproduces itself.
         Test.@test full_again.corrected == full.corrected
         Test.@test full_again.result.contigs == full.result.contigs

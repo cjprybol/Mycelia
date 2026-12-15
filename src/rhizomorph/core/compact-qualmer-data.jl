@@ -31,7 +31,45 @@ as under `:full`.
    `_move_evidence_containers` during the double-strand conversion) are recorded
    as marks, so the read-only view replays the same container history and
    therefore the same iteration order as `:full`.
+7. The layout is append-only: entries and quality bytes are never removed or
+   rewritten, and `length(quality) == stride * length(entries)` always holds
+   (`stride` is `quality_width` for vertices, `2 * quality_width` for edges).
+
+# Where `:compact` differs from `:full` (each throws `ArgumentError`)
+- `merge_strand_evidence!` / `merge_strands!` (no production caller).
+- A third evidence-container rebuild of one object (a third double-strand
+  conversion of the same data).
+- Quality vectors of different lengths on one vertex or edge, or an edge entry
+  whose `from_quality` and `to_quality` differ in length (graph builders always
+  store length-k vectors).
+- Positions outside `Int32`.
 """
+
+"""
+    _CompactBuildIndex
+
+Transient lookup index for building `:compact` data in O(1) amortized time per
+insertion. It exists only while a graph builder or conversion holds it on the
+table (`_compact_begin_index!` / `_compact_end_index!`); it is not part of the
+graph and is never charged as graph memory. Without it `add_evidence!` scans the
+object's entries, which is correct but linear in the object's size.
+
+- `observations`: (object, dataset/observation key) pairs that have an entry.
+- `entries`: (object, dataset/observation key, position key, strand/quality hash)
+  of each stored entry, mapped to its index; a hit is confirmed byte for byte.
+- `indexed`: entries already indexed per object; objects that held entries
+  before the index existed are indexed on first touch.
+"""
+mutable struct _CompactBuildIndex
+    const observations::Set{Tuple{UInt, UInt64}}
+    const entries::Dict{Tuple{UInt, UInt64, UInt64, UInt64}, Int32}
+    const indexed::Dict{UInt, Int}
+
+    function _CompactBuildIndex()
+        new(Set{Tuple{UInt, UInt64}}(), Dict{Tuple{UInt, UInt64, UInt64, UInt64}, Int32}(),
+            Dict{UInt, Int}())
+    end
+end
 
 """
     ObservationTable()
@@ -53,9 +91,12 @@ happens during graph construction, which is single-threaded per graph.
 - `alias_string_bytes::Int`: bytes `Base.summarysize` would charge for distinct
   `String` objects whose content was already interned (duplicate read IDs). Only
   the memory gate reads it, to keep its `:full`-equivalent charge from falling
-  below what `:full` holds.
+  below what `:full` holds. `:full` keeps such an object only where it was the
+  first one seen for a vertex, so the charge can exceed the `:full` size by at
+  most this many bytes (and gate decisions can differ only within that band).
 - `last_alias`: the last such alias object, so one object passed for many
   entries in a row is charged once.
+- `build_index`: the transient `_CompactBuildIndex` while a builder holds one.
 """
 mutable struct ObservationTable
     const observation_ids::Vector{String}
@@ -64,9 +105,11 @@ mutable struct ObservationTable
     const dataset_index::Dict{String, UInt16}
     alias_string_bytes::Int
     last_alias::Union{Nothing, String}
+    build_index::Union{Nothing, _CompactBuildIndex}
 
     function ObservationTable()
-        new(String[], Dict{String, UInt32}(), String[], Dict{String, UInt16}(), 0, nothing)
+        new(String[], Dict{String, UInt32}(), String[], Dict{String, UInt16}(), 0, nothing,
+            nothing)
     end
 end
 
@@ -115,8 +158,8 @@ Vertex data for the `:compact` qualmer profile; holds the same evidence as
 - `Kmer::T`: the k-mer as observed
 - `table::ObservationTable`: the graph's shared ID table
 - `entries::Vector{CompactQualityEntry}`: evidence in insertion order, deduplicated
-- `quality::Vector{UInt8}`: every entry's Phred+33 quality bytes, concatenated;
-  all entries of one vertex have the same width
+- `quality::Vector{UInt8}`: every entry's Phred+33 quality bytes, concatenated
+- `quality_width::UInt32`: quality bytes per entry (set by the first entry)
 - `rebuild_marks::NTuple{2, UInt32}`: entry counts at which `:full` would have
   rebuilt its evidence containers (0 = unused)
 - `observation_count::UInt32`: distinct (dataset, observation) pairs
@@ -128,12 +171,13 @@ mutable struct CompactQualmerVertexData{T}
     const table::ObservationTable
     const entries::Vector{CompactQualityEntry}
     const quality::Vector{UInt8}
+    quality_width::UInt32
     rebuild_marks::NTuple{2, UInt32}
     observation_count::UInt32
 
     function CompactQualmerVertexData(kmer::T, table::ObservationTable) where {T}
-        new{T}(
-            kmer, table, CompactQualityEntry[], UInt8[], (UInt32(0), UInt32(0)), UInt32(0))
+        new{T}(kmer, table, CompactQualityEntry[], UInt8[], UInt32(0),
+            (UInt32(0), UInt32(0)), UInt32(0))
     end
 end
 
@@ -146,18 +190,20 @@ end
 
 Edge data for the `:compact` qualmer profile; holds the same evidence as
 `QualmerEdgeData`. Fields as for `CompactQualmerVertexData`, with
-`CompactEdgeQualityEntry` entries and `2w` quality bytes per entry (`from` then
-`to`).
+`CompactEdgeQualityEntry` entries and `2 * quality_width` quality bytes per entry
+(`from` then `to`).
 """
 mutable struct CompactQualmerEdgeData
     const table::ObservationTable
     const entries::Vector{CompactEdgeQualityEntry}
     const quality::Vector{UInt8}
+    quality_width::UInt32
     rebuild_marks::NTuple{2, UInt32}
     observation_count::UInt32
 
     function CompactQualmerEdgeData(table::ObservationTable)
-        new(table, CompactEdgeQualityEntry[], UInt8[], (UInt32(0), UInt32(0)), UInt32(0))
+        new(table, CompactEdgeQualityEntry[], UInt8[], UInt32(0), (UInt32(0), UInt32(0)),
+            UInt32(0))
     end
 end
 
@@ -182,21 +228,26 @@ const AnyQualmerEdgeData = Union{QualmerEdgeData, CompactQualmerEdgeData}
 """
     ReadOnlyEvidenceSet{E}
 
-Read-only wrapper of one observation's evidence `Set` in a materialized compact
-view. Iterates in the wrapped `Set`'s order.
+Read-only view of one observation's evidence `Set` within a
+`CompactEvidenceView`. It resolves through its parent on every access, so it
+reflects evidence added after it was created, as the live `:full` `Set` does.
 """
 struct ReadOnlyEvidenceSet{E} <: AbstractSet{E}
-    set::Set{E}
+    view::AbstractDict{String}
+    dataset_id::String
+    observation_id::String
 end
 
 """
     ReadOnlyObservationEvidence{E}
 
-Read-only wrapper of one dataset's `observation_id => Set` map in a materialized
-compact view. Values are returned as `ReadOnlyEvidenceSet`s.
+Read-only view of one dataset's `observation_id => Set` map within a
+`CompactEvidenceView`; values are `ReadOnlyEvidenceSet`s. Resolves through its
+parent on every access.
 """
 struct ReadOnlyObservationEvidence{E} <: AbstractDict{String, ReadOnlyEvidenceSet{E}}
-    dict::Dict{String, Set{E}}
+    view::AbstractDict{String}
+    dataset_id::String
 end
 
 """
@@ -209,12 +260,15 @@ object.
 
 Order-free queries (`length`, `isempty`, `haskey`, `preferred_evidence_strand`)
 are answered from the flat entries. Anything that iterates or indexes builds the
-`:full` containers once per view by replaying the entries through `add_evidence!`
-and the recorded container rebuilds (`_compact_full_evidence`), which reproduces
-the `:full` iteration order exactly. Writes throw.
+`:full` containers by replaying the entries through `add_evidence!` and the
+recorded container rebuilds (`_compact_full_evidence`), which reproduces the
+`:full` iteration order exactly. The built containers are cached with the entry
+count they were built from and rebuilt when evidence has been added since, so a
+view always agrees with the live data. Writes throw.
 """
 mutable struct CompactEvidenceView{D, E} <:
                AbstractDict{String, ReadOnlyObservationEvidence{E}}
     const data::D
     materialized::Union{Nothing, Dict{String, Dict{String, Set{E}}}}
+    materialized_entries::Int
 end

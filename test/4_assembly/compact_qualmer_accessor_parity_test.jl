@@ -14,6 +14,7 @@ import FASTX
 import Kmers
 import MetaGraphsNext
 import StableRNGs
+import JLD2
 
 if !isdefined(Main, :test_throws_message)
     include(joinpath(dirname(@__DIR__), "test_helpers.jl"))
@@ -174,12 +175,17 @@ function edge_accessors()
     return accessors
 end
 
+# Accessors that query every observation one by one; quadratic in a vertex's
+# depth, so skipped on the deep-vertex graph.
+const PER_OBSERVATION_ACCESSORS = ("viterbi vertex quality",)
+
 """
 Compare two graphs built from the same input under `:full` and `:compact`:
 identical label and edge-label order, and `isequal` results from every accessor
 on every vertex and edge. Returns the number of comparisons made.
+`per_observation = false` skips the accessors that look up each observation.
 """
-function check_profile_parity(full_graph, compact_graph)
+function check_profile_parity(full_graph, compact_graph; per_observation::Bool = true)
     full_labels = collect(MetaGraphsNext.labels(full_graph))
     Test.@test full_labels == collect(MetaGraphsNext.labels(compact_graph))
     full_edges = collect(MetaGraphsNext.edge_labels(full_graph))
@@ -187,6 +193,10 @@ function check_profile_parity(full_graph, compact_graph)
     Test.@test !isempty(full_labels)
     comparisons = 0
     for (name, accessor) in vertex_accessors()
+        if !per_observation && (name in PER_OBSERVATION_ACCESSORS ||
+            startswith(name, "get_observation_evidence"))
+            continue
+        end
         mismatches = count(
             label -> !isequal(accessor(full_graph[label]),
                 accessor(compact_graph[label])), full_labels)
@@ -212,6 +222,43 @@ function check_profile_parity(full_graph, compact_graph)
     Test.@test Mycelia._viterbi_graph_has_reverse_strand_evidence(full_graph) ==
                Mycelia._viterbi_graph_has_reverse_strand_evidence(compact_graph)
     return comparisons
+end
+
+"""
+Reads of one region that opens with a 30-base homopolymer, so one k-mer occurs
+many times per read (large evidence `Set`s) and is seen by every read (a large
+observation `Dict`). Substitutions only; unique identifiers.
+"""
+function hub_reads(; seed::Int, n_reads::Int = 150, error_rate::Float64 = 0.03)
+    rng = StableRNGs.StableRNG(seed)
+    bases = ('A', 'C', 'G', 'T')
+    region = repeat('A', 30) * String([rand(rng, bases) for _ in 1:90])
+    records = FASTX.FASTQ.Record[]
+    for read_index in 1:n_reads
+        sequence = String([rand(rng) < error_rate ? rand(rng, bases) : base
+                           for base in region])
+        quality = String([Char(33 + rand(rng, 2:41)) for _ in sequence])
+        push!(records, FASTX.FASTQ.Record("hub_read_$(read_index)", sequence, quality))
+    end
+    return records
+end
+
+"""
+Largest observation-`Dict` and entry-`Set` slot counts in a `:full` graph, to
+prove a fixture reaches containers past their initial 16 slots.
+"""
+function largest_full_containers(full_graph)
+    largest_observations = 16
+    largest_set = 16
+    for label in MetaGraphsNext.labels(full_graph)
+        for observations in values(full_graph[label].evidence)
+            largest_observations = max(largest_observations, length(observations.slots))
+            for entries in values(observations)
+                largest_set = max(largest_set, length(entries.dict.slots))
+            end
+        end
+    end
+    return (largest_observations, largest_set)
 end
 
 Test.@testset "compact qualmer profile: accessor parity with :full" begin
@@ -448,5 +495,185 @@ Test.@testset "compact qualmer profile: accessor parity with :full" begin
             Mycelia.Rhizomorph.build_qualmer_graph(compact_parity_reads(seed = 1), 5;
                 memory_profile = :compressed)
         end
+    end
+
+    Test.@testset "large containers: hub and homopolymer graphs" begin
+        records = hub_reads(seed = 5)
+        built = Dict{Tuple{Symbol, Symbol}, Any}()
+        for mode in (:singlestrand, :doublestrand, :canonical), profile in (:full, :compact)
+            built[(mode, profile)] = Mycelia.Rhizomorph.build_qualmer_graph(records, 5;
+                mode = mode, memory_profile = profile)
+        end
+        for mode in (:singlestrand, :doublestrand, :canonical)
+            observations_slots, set_slots = largest_full_containers(built[(mode, :full)])
+            # The fixture must grow containers past 16 slots, or it tests nothing new.
+            Test.@test observations_slots >= 256
+            Test.@test set_slots >= 64
+            Test.@test check_profile_parity(built[(mode, :full)], built[(mode, :compact)]) > 0
+        end
+        twice = Dict(profile => Mycelia.Rhizomorph.convert_to_doublestrand(
+                         Mycelia.Rhizomorph.convert_to_doublestrand(
+                         Mycelia.Rhizomorph.build_qualmer_graph(records, 5;
+                         mode = :singlestrand, memory_profile = profile)))
+        for profile in (:full, :compact))
+        Test.@test check_profile_parity(twice[:full], twice[:compact]) > 0
+    end
+
+    Test.@testset "a deep vertex builds in linear time" begin
+        # One 40-base region read 3000 times: every k-mer has 3000 observations.
+        rng = StableRNGs.StableRNG(31)
+        region = String([rand(rng, ('A', 'C', 'G', 'T')) for _ in 1:40])
+        deep_reads = [FASTX.FASTQ.Record("deep_$(i)", region,
+                          String([Char(33 + rand(rng, 2:41)) for _ in region]))
+                      for i in 1:3000]
+        warmup = deep_reads[1:20]
+        for profile in (:full, :compact)
+            Mycelia.Rhizomorph.build_qualmer_graph(warmup, 11; mode = :doublestrand,
+                memory_profile = profile)
+        end
+        full_time = @elapsed full_graph = Mycelia.Rhizomorph.build_qualmer_graph(
+            deep_reads, 11; mode = :doublestrand, memory_profile = :full)
+        compact_time = @elapsed compact_graph = Mycelia.Rhizomorph.build_qualmer_graph(
+            deep_reads, 11; mode = :doublestrand, memory_profile = :compact)
+        @info "deep-vertex build" full_time compact_time
+        Test.@test maximum(label -> Mycelia.Rhizomorph.count_total_observations(
+                full_graph[label]), MetaGraphsNext.labels(full_graph)) >= 3000
+        # A scan per insertion would cost about 3000^2 / 2 comparisons per vertex
+        # and edge here, seconds rather than the milliseconds of the :full build.
+        Test.@test compact_time < 5 * full_time + 1.0
+        Test.@test compact_graph[first(MetaGraphsNext.labels(compact_graph))].table.build_index ===
+                   nothing
+        Test.@test check_profile_parity(full_graph, compact_graph; per_observation = false) > 0
+    end
+
+    Test.@testset "a held view follows later additions, as the :full Dict does" begin
+        kmer = Kmers.DNAKmer{3}("ACG")
+        full_vertex = Mycelia.Rhizomorph.QualmerVertexData(kmer)
+        compact_vertex = Mycelia.Rhizomorph.CompactQualmerVertexData(kmer,
+            Mycelia.Rhizomorph.ObservationTable())
+        add_both!(dataset_id, observation_id, position) = for vertex in (full_vertex,
+            compact_vertex)
+            Mycelia.Rhizomorph.add_evidence!(vertex, dataset_id, observation_id,
+                Mycelia.Rhizomorph.QualityEvidenceEntry(position, Mycelia.Rhizomorph.Forward,
+                    UInt8[60, 61, 62]))
+        end
+        add_both!("dataset_01", "read_1", 1)
+        full_view = full_vertex.evidence
+        compact_view = compact_vertex.evidence
+        full_inner = full_view["dataset_01"]
+        compact_inner = compact_view["dataset_01"]
+        Test.@test isequal(collect(keys(compact_view)), collect(keys(full_view)))
+        add_both!("dataset_01", "read_2", 2)
+        add_both!("dataset_02", "read_1", 3)
+        Test.@test length(compact_view) == length(full_view) == 2
+        Test.@test isequal(collect(keys(compact_view)), collect(keys(full_view)))
+        Test.@test isequal(collect(compact_view["dataset_02"]["read_1"]),
+            collect(full_view["dataset_02"]["read_1"]))
+        Test.@test isequal(collect(keys(compact_inner)), collect(keys(full_inner)))
+        Test.@test length(compact_inner) == length(full_inner) == 2
+        Test.@test isequal(
+            [(observation_id, collect(entries))
+             for (observation_id, entries) in compact_view["dataset_01"]],
+            [(observation_id, collect(entries))
+             for (observation_id, entries) in full_view["dataset_01"]])
+    end
+
+    Test.@testset "callers of _type_has_evidence_map" begin
+        records = compact_parity_reads(seed = 61)
+        graphs = Dict(profile => Mycelia.Rhizomorph.build_qualmer_graph(records, 11;
+                          mode = :doublestrand, memory_profile = profile)
+        for profile in (:full, :compact))
+        canonical = Dict(profile => Mycelia.Rhizomorph.build_qualmer_graph(records, 11;
+                             mode = :canonical, memory_profile = profile)
+        for profile in (:full, :compact))
+        mktempdir() do directory
+            paths = Dict{Symbol, String}()
+            canonical_paths = Dict{Symbol, String}()
+            for profile in (:full, :compact)
+                paths[profile] = joinpath(directory, "$(profile).gfa")
+                Mycelia.Rhizomorph.write_gfa_next(graphs[profile], paths[profile])
+                canonical_paths[profile] = joinpath(directory, "$(profile)_canonical.gfa")
+                Mycelia.Rhizomorph.write_gfa_canonical(canonical[profile],
+                    canonical_paths[profile])
+            end
+            Test.@test read(paths[:full]) == read(paths[:compact])
+            Test.@test read(canonical_paths[:full]) == read(canonical_paths[:compact])
+            Test.@test count(==(UInt8('S')), read(paths[:compact])) > 0
+        end
+        filtered = Dict(profile => Mycelia.Rhizomorph.filter_top_coverage(graphs[profile];
+                            top_fraction = 0.3)
+        for profile in (:full, :compact))
+        Test.@test collect(MetaGraphsNext.labels(filtered[:full])) ==
+                   collect(MetaGraphsNext.labels(filtered[:compact]))
+        Test.@test collect(MetaGraphsNext.edge_labels(filtered[:full])) ==
+                   collect(MetaGraphsNext.edge_labels(filtered[:compact]))
+        path = collect(MetaGraphsNext.labels(graphs[:full]))[1:10]
+        Test.@test Mycelia.Rhizomorph.calculate_path_support(graphs[:full], path) ==
+                   Mycelia.Rhizomorph.calculate_path_support(graphs[:compact], path)
+        Test.@test Mycelia.Rhizomorph.calculate_path_support(graphs[:full], path) > 10
+        Test.@test all(
+            edge -> Mycelia.Rhizomorph._edge_support(graphs[:full], edge...) ==
+                    Mycelia.Rhizomorph._edge_support(graphs[:compact], edge...),
+            MetaGraphsNext.edge_labels(graphs[:full]))
+        variable = Dict(profile => Mycelia.Rhizomorph.convert_fixed_to_variable(graphs[profile])
+        for profile in (:full, :compact))
+        Test.@test collect(MetaGraphsNext.labels(variable[:full])) ==
+                   collect(MetaGraphsNext.labels(variable[:compact]))
+        Test.@test all(
+            label -> isequal(evidence_layout(variable[:full][label]),
+                evidence_layout(variable[:compact][label])) &&
+                     variable[:full][label].quality_scores ==
+                     variable[:compact][label].quality_scores,
+            MetaGraphsNext.labels(variable[:full]))
+        Test.@test all(
+            edge -> isequal(evidence_layout(variable[:full][edge...]),
+                evidence_layout(variable[:compact][edge...])),
+            MetaGraphsNext.edge_labels(variable[:full]))
+    end
+
+    Test.@testset "a third double-strand conversion fails loudly" begin
+        graph = Mycelia.Rhizomorph.build_qualmer_graph(compact_parity_reads(seed = 71), 11;
+            mode = :doublestrand, memory_profile = :compact)
+        twice = Mycelia.Rhizomorph.convert_to_doublestrand(graph)
+        test_throws_message(ArgumentError, "at most two evidence-container rebuilds") do
+            Mycelia.Rhizomorph.convert_to_doublestrand(twice)
+        end
+    end
+
+    Test.@testset "layout guards and display" begin
+        graph = Mycelia.Rhizomorph.build_qualmer_graph(compact_parity_reads(seed = 81), 11;
+            mode = :doublestrand, memory_profile = :compact)
+        vertex = graph[first(MetaGraphsNext.labels(graph))]
+        Test.@test length(vertex.quality) == Int(vertex.quality_width) * length(vertex.entries)
+        shown = sprint(show, vertex)
+        Test.@test occursin("CompactQualmerVertexData", shown)
+        Test.@test !occursin("read_", shown)
+        Test.@test length(shown) < 200
+        Test.@test !occursin("read_", sprint(show, vertex.table))
+        edge = graph[first(MetaGraphsNext.edge_labels(graph))...]
+        Test.@test !occursin("read_", sprint(show, edge))
+        push!(vertex.quality, 0x40)
+        test_throws_message(ErrorException, "inconsistent") do
+            Mycelia.Rhizomorph.get_vertex_joint_quality(vertex, "dataset_01")
+        end
+        pop!(vertex.quality)
+    end
+
+    Test.@testset "JLD2 round trip" begin
+        records = compact_parity_reads(seed = 91)
+        full_graph = Mycelia.Rhizomorph.build_qualmer_graph(records, 11;
+            mode = :doublestrand, memory_profile = :full)
+        compact_graph = Mycelia.Rhizomorph.build_qualmer_graph(records, 11;
+            mode = :doublestrand, memory_profile = :compact)
+        reloaded = mktempdir() do directory
+            path = joinpath(directory, "compact_graph.jld2")
+            JLD2.save_object(path, compact_graph)
+            JLD2.load_object(path)
+        end
+        Test.@test check_profile_parity(full_graph, reloaded) > 0
+        tables = Set(objectid(reloaded[label].table)
+        for label in MetaGraphsNext.labels(reloaded))
+        @info "JLD2 reload: distinct ObservationTables" length(tables)
+        Test.@test length(tables) == 1
     end
 end

@@ -4,12 +4,16 @@
 # counts, never its own smaller size. These tests require:
 #   - `_indel_graph_memory_lower_bound` to be EQUAL under both profiles;
 #   - `_indel_graph_memory_bytes(compact)` to EQUAL `Base.summarysize` of the
-#     `:full` graph when no collection runs during the walks (unique read IDs),
-#     and never to fall below it (duplicated read IDs);
-#   - every gate decision on the same live-heap reading to be identical;
-#   - the same on a stress graph whose containers grow far past their initial
+#     `:full` graph when no collection runs during the walks (unique read IDs,
+#     Julia 1.10), never to fall below it, and to exceed it with duplicated read
+#     IDs by at most the duplicated ID strings' bytes;
+#   - the live-heap reading for a `:compact` graph to be raised by exactly the
+#     difference between that charge and the `:compact` graph's own size, so
+#     every gate decision matches `:full` when each profile reads its own heap;
+#   - the same on stress graphs whose containers grow far past their initial
 #     16 slots (a hub k-mer seen by every read, many entries per read), where
-#     Julia's probe-length rehash makes slot counts depend on key hashes.
+#     Julia's probe-length rehash makes slot counts depend on key hashes, after
+#     every conversion, and on a two-dataset graph.
 #
 # Run directly:
 #   julia --project=. test/4_assembly/compact_qualmer_memory_gate_test.jl
@@ -95,33 +99,178 @@ function without_collection(f)
     end
 end
 
-Test.@testset "compact qualmer profile: :full-equivalent memory gate" begin
-    Test.@testset "stress graph with large containers, $(mode)" for mode in (
-        :singlestrand, :doublestrand)
-        records = hub_reads(seed = 5)
-        full_graph = Mycelia.Rhizomorph.build_qualmer_graph(records, 5; mode = mode,
-            memory_profile = :full)
-        compact_graph = Mycelia.Rhizomorph.build_qualmer_graph(records, 5; mode = mode,
-            memory_profile = :compact)
-        # The fixture must grow containers past 16 slots, or it tests nothing new.
-        largest_observations = maximum(
-            label -> maximum(length(observations.slots)
-            for observations in values(full_graph[label].evidence)),
-            MetaGraphsNext.labels(full_graph))
-        largest_set = maximum(
-            label -> maximum(length(entries.dict.slots)
-            for observations in values(full_graph[label].evidence)
-            for entries in values(observations)),
-            MetaGraphsNext.labels(full_graph))
-        Test.@test largest_observations >= 256
-        Test.@test largest_set >= 64
-        Test.@test Mycelia._indel_graph_memory_lower_bound(compact_graph) ==
-                   Mycelia._indel_graph_memory_lower_bound(full_graph)
-        full_bytes, compact_charge = without_collection() do
-            (Int(Base.summarysize(full_graph)),
-                Mycelia._indel_graph_memory_bytes(compact_graph))
-        end
+"""
+`true` on the Julia versions where the `:full`-equivalent byte model is verified
+(1.10); elsewhere the charge is measured on materialized `:full` objects and is
+only required never to fall below the `:full` value.
+"""
+const EXACT_LAYOUT = Mycelia.Rhizomorph._COMPACT_VERIFIED_LAYOUT
+
+const COMPACT_DATA_EXCLUDE = Union{DataType, Core.TypeName, Core.MethodInstance,
+    Mycelia.Rhizomorph.CompactQualmerVertexData, Mycelia.Rhizomorph.CompactQualmerEdgeData}
+
+"""
+Check the gate inputs for one `:full` / `:compact` pair built from the same
+input: equal lower bounds, a charge equal to (`exact`) or at least (otherwise)
+`Base.summarysize` of the `:full` graph, and, on Julia 1.10, the compact data
+model matching `Base.summarysize` of the `:compact` graph. Returns
+`(full_bytes, compact_charge, compact_bytes)` measured with collection off.
+"""
+function check_gate_inputs(full_graph, compact_graph; exact::Bool = true)
+    Test.@test Mycelia.Rhizomorph._is_compact_qualmer_graph(compact_graph)
+    Test.@test !Mycelia.Rhizomorph._is_compact_qualmer_graph(full_graph)
+    Test.@test Mycelia._indel_graph_live_adjustment(full_graph) == 0
+    Test.@test Mycelia._indel_graph_memory_lower_bound(compact_graph) ==
+               Mycelia._indel_graph_memory_lower_bound(full_graph)
+    full_bytes, compact_charge,
+    compact_bytes,
+    compact_model = without_collection() do
+        (Int(Base.summarysize(full_graph)),
+            Mycelia._indel_graph_memory_bytes(compact_graph),
+            Int(Base.summarysize(compact_graph)),
+            Int(Base.summarysize(compact_graph; exclude = COMPACT_DATA_EXCLUDE)) +
+            Mycelia.Rhizomorph._compact_actual_data_bytes(compact_graph))
+    end
+    if exact && EXACT_LAYOUT
         Test.@test compact_charge == full_bytes
+    else
+        Test.@test compact_charge >= full_bytes
+    end
+    if EXACT_LAYOUT
+        Test.@test compact_model == compact_bytes
+    end
+    # With collection on, `Base.summarysize` of the :full graph can only report
+    # less.
+    Test.@test Mycelia._indel_graph_memory_bytes(compact_graph) >=
+               Int(Base.summarysize(full_graph))
+    # The compact layout is smaller than what it is charged, and the live-heap
+    # adjustment is exactly the difference.
+    Test.@test compact_bytes < compact_charge
+    if EXACT_LAYOUT
+        Test.@test Mycelia._indel_graph_live_adjustment(compact_graph) ==
+                   compact_charge - compact_bytes
+    end
+    return (full_bytes, compact_charge, compact_bytes)
+end
+
+"""
+Gate decisions for both profiles at and around every threshold, with each
+profile given the live-heap reading it would actually see: the same other heap
+plus its own graph. Decisions must be identical.
+"""
+function check_gate_decisions(full_graph, compact_graph, full_bytes, compact_bytes)
+    other_bytes = 2 * full_bytes
+    full_live = other_bytes + full_bytes
+    compact_live = other_bytes + compact_bytes
+    full_lower_bound = Mycelia._indel_graph_memory_lower_bound(full_graph)
+    checked = 0
+    for variants in (2, 4)
+        fit_threshold = (variants - 1) * full_bytes + full_live
+        overflow_threshold = variants * full_lower_bound
+        shortcut_threshold = variants * full_live
+        limits = Int[]
+        for threshold in (fit_threshold, overflow_threshold, shortcut_threshold),
+            offset in -2:2
+
+            push!(limits, threshold + offset)
+        end
+        for limit in limits
+            decide(graph, live) =
+                without_collection() do
+                    Mycelia._indel_graph_variants_fit_memory(graph, variants, limit;
+                        read_live_bytes = () -> live)
+                end
+            Test.@test decide(full_graph, full_live) == decide(compact_graph, compact_live)
+            preflight(graph, live) =
+                without_collection() do
+                    Mycelia._indel_graph_memory_preflight_refuses(graph, limit;
+                        read_live_bytes = () -> live)
+                end
+            Test.@test preflight(full_graph, full_live) ==
+                       preflight(compact_graph, compact_live)
+            checked += 1
+        end
+        # The thresholds separate admit from refuse.
+        Test.@test without_collection() do
+            Mycelia._indel_graph_variants_fit_memory(compact_graph, variants,
+                fit_threshold; read_live_bytes = () -> compact_live)
+        end
+        Test.@test !without_collection() do
+            Mycelia._indel_graph_variants_fit_memory(compact_graph, variants,
+                fit_threshold - 1; read_live_bytes = () -> compact_live)
+        end
+    end
+    return checked
+end
+
+"""
+`:full` / `:compact` graphs of `records` at `k`: single-strand, double-strand
+(once and twice), canonical and back to single-strand.
+"""
+function conversion_pairs(records, k)
+    pairs = Dict{String, Tuple{Any, Any}}()
+    graphs = Dict{Symbol, Dict{String, Any}}()
+    for profile in (:full, :compact)
+        singlestrand = Mycelia.Rhizomorph.build_qualmer_graph(records, k;
+            mode = :singlestrand, memory_profile = profile)
+        doublestrand = Mycelia.Rhizomorph.convert_to_doublestrand(singlestrand)
+        canonical = Mycelia.Rhizomorph.convert_to_canonical(singlestrand)
+        graphs[profile] = Dict{String, Any}(
+            "singlestrand" => singlestrand,
+            "doublestrand" => doublestrand,
+            "doublestrand twice" => Mycelia.Rhizomorph.convert_to_doublestrand(doublestrand),
+            "canonical" => canonical,
+            "unfolded canonical" => Mycelia.Rhizomorph.convert_to_singlestrand(canonical))
+    end
+    for name in keys(graphs[:full])
+        pairs[name] = (graphs[:full][name], graphs[:compact][name])
+    end
+    return pairs
+end
+
+Test.@testset "compact qualmer profile: :full-equivalent memory gate" begin
+    Test.@testset "stress graphs with large containers" begin
+        for (name, (full_graph, compact_graph)) in conversion_pairs(hub_reads(seed = 5), 5)
+            observations_slots = maximum(
+                label -> maximum(length(observations.slots)
+                for observations in values(full_graph[label].evidence)),
+                MetaGraphsNext.labels(full_graph))
+            set_slots = maximum(
+                label -> maximum(length(entries.dict.slots)
+                for observations in values(full_graph[label].evidence)
+                for entries in values(observations)),
+                MetaGraphsNext.labels(full_graph))
+            # Containers must grow past 16 slots, or this tests nothing new.
+            Test.@test observations_slots >= 256
+            Test.@test set_slots >= 64
+            full_bytes, _, compact_bytes = check_gate_inputs(full_graph, compact_graph)
+            Test.@test check_gate_decisions(
+                full_graph, compact_graph, full_bytes, compact_bytes) > 0
+        end
+    end
+
+    Test.@testset "two datasets" begin
+        graphs = Dict{Symbol, Any}()
+        for profile in (:full, :compact)
+            graph = Mycelia.Rhizomorph.build_qualmer_graph(hub_reads(seed = 6), 5;
+                mode = :singlestrand, memory_profile = profile)
+            Mycelia.Rhizomorph.add_observations_to_graph!(graph,
+                memory_gate_reads(seed = 7, coverage = 4), 5; dataset_id = "dataset_02")
+            Mycelia.Rhizomorph.add_observations_to_graph!(graph, hub_reads(seed = 8), 5;
+                dataset_id = "dataset_02")
+            graphs[profile] = graph
+        end
+        Test.@test any(
+            label -> length(Mycelia.Rhizomorph.get_all_dataset_ids(graphs[:compact][label])) ==
+                     2, MetaGraphsNext.labels(graphs[:compact]))
+        check_gate_inputs(graphs[:full], graphs[:compact])
+        doublestrand = Dict(profile => Mycelia.Rhizomorph.convert_to_doublestrand(graphs[profile])
+        for profile in (:full, :compact))
+        full_bytes, _,
+        compact_bytes = check_gate_inputs(
+            doublestrand[:full], doublestrand[:compact])
+        Test.@test check_gate_decisions(doublestrand[:full], doublestrand[:compact],
+            full_bytes, compact_bytes) > 0
     end
 
     Test.@testset "graph charge, $(mode), k=$(k), duplicate_every=$(duplicate_every)" for mode in
@@ -134,70 +283,72 @@ Test.@testset "compact qualmer profile: :full-equivalent memory gate" begin
             memory_profile = :full)
         compact_graph = Mycelia.Rhizomorph.build_qualmer_graph(records, k; mode = mode,
             memory_profile = :compact)
-        Test.@test Mycelia.Rhizomorph._is_compact_qualmer_graph(compact_graph)
-        Test.@test !Mycelia.Rhizomorph._is_compact_qualmer_graph(full_graph)
-
-        full_lower_bound = Mycelia._indel_graph_memory_lower_bound(full_graph)
-        Test.@test full_lower_bound > 0
-        Test.@test Mycelia._indel_graph_memory_lower_bound(compact_graph) ==
-                   full_lower_bound
-
-        full_bytes,
-        compact_charge = without_collection() do
-            (Int(Base.summarysize(full_graph)),
-                Mycelia._indel_graph_memory_bytes(compact_graph))
-        end
+        full_bytes, compact_charge,
+        compact_bytes = check_gate_inputs(
+            full_graph, compact_graph; exact = duplicate_every == 0)
         if duplicate_every == 0
-            Test.@test compact_charge == full_bytes
+            Test.@test check_gate_decisions(
+                full_graph, compact_graph, full_bytes, compact_bytes) > 0
         else
-            # A duplicated read ID may or may not leave a second String object
-            # in the :full graph; the charge counts every one it saw.
-            Test.@test compact_charge >= full_bytes
-        end
-        # With collection on, `Base.summarysize` of the :full graph can only
-        # report less.
-        Test.@test Mycelia._indel_graph_memory_bytes(compact_graph) >=
-                   Int(Base.summarysize(full_graph))
-        # The compact layout itself is far smaller than what it is charged.
-        Test.@test Base.summarysize(compact_graph) < compact_charge
-
-        if duplicate_every == 0
-            # Identical decisions on identical live-heap readings, at and around
-            # every threshold the rules use.
-            # Larger than the graph, so the live-heap shortcut cannot admit at
-            # the fit threshold and the measured rule decides.
-            live_bytes = 2 * full_bytes
-            for variants in (2, 4)
-                fit_threshold = (variants - 1) * full_bytes + live_bytes
-                overflow_threshold = variants * full_lower_bound
-                limits = Int[]
-                for threshold in (fit_threshold, overflow_threshold), offset in -2:2
-
-                    push!(limits, threshold + offset)
-                end
-                push!(limits, variants * live_bytes - 1, variants * live_bytes)
-                for limit in limits
-                    decide(graph) =
-                        without_collection() do
-                            Mycelia._indel_graph_variants_fit_memory(
-                                graph, variants, limit;
-                                read_live_bytes = () -> live_bytes)
-                        end
-                    Test.@test decide(full_graph) == decide(compact_graph)
-                    preflight(graph) = Mycelia._indel_graph_memory_preflight_refuses(graph,
-                        limit; read_live_bytes = () -> live_bytes)
-                    Test.@test preflight(full_graph) == preflight(compact_graph)
-                end
-                # The thresholds do separate admit from refuse.
-                decide_at(limit) =
-                    without_collection() do
-                        Mycelia._indel_graph_variants_fit_memory(
-                            compact_graph, variants, limit;
-                            read_live_bytes = () -> live_bytes)
-                    end
-                Test.@test decide_at(fit_threshold)
-                Test.@test !decide_at(fit_threshold - 1)
+            # A duplicated read ID leaves a second String object in the :full
+            # graph only where it was the first seen for a vertex; the charge
+            # counts every one, so it exceeds :full by at most those bytes.
+            table = compact_graph[first(MetaGraphsNext.labels(compact_graph))].table
+            Test.@test table.alias_string_bytes > 0
+            if EXACT_LAYOUT
+                Test.@test 0 <= compact_charge - full_bytes <= table.alias_string_bytes
             end
+        end
+    end
+
+    Test.@testset "the live-heap reading is adjusted for a :compact graph" begin
+        # Reviewer scenario: :compact graph 1 GB, :full-equivalent 3 GB, other
+        # live heap 0.5 GB, 4 variants, a 6.5 GB limit. :full refuses
+        # ((4 - 1) * 3 > 6.5 - 3.5); an unadjusted :compact reading (1.5 GB)
+        # would pass the live-heap shortcut (1.5 <= 6.5 / 4) and admit.
+        graph = Mycelia.Rhizomorph.build_qualmer_graph(memory_gate_reads(seed = 3), 11;
+            mode = :doublestrand, memory_profile = :compact)
+        gigabyte = 1_000_000_000
+        decide(limit;
+            live,
+            adjustment) = Mycelia._indel_graph_variants_fit_memory(
+            graph, 4, limit;
+            measure_graph_bytes = _ -> 3 * gigabyte,
+            measure_graph_lower_bound = _ -> 2 * gigabyte,
+            read_live_bytes = () -> live,
+            measure_live_adjustment = _ -> adjustment)
+        full_like(limit) = decide(limit; live = 3_500_000_000, adjustment = 0)
+        compact_like(limit) = decide(limit; live = 1_500_000_000, adjustment = 2 * gigabyte)
+        Test.@test !full_like(6_500_000_000)
+        Test.@test !compact_like(6_500_000_000)
+        Test.@test decide(6_500_000_000; live = 1_500_000_000, adjustment = 0)
+        # Both admit at a 20 GB limit (3.5 <= 20 / 4).
+        Test.@test full_like(20 * gigabyte)
+        Test.@test compact_like(20 * gigabyte)
+        # Both admit through the measured rule: (4 - 1) * 3 <= 13 - 3.5.
+        Test.@test full_like(13 * gigabyte)
+        Test.@test compact_like(13 * gigabyte)
+        preflight(limit;
+            live,
+            adjustment) = Mycelia._indel_graph_memory_preflight_refuses(
+            graph, limit;
+            measure_graph_lower_bound = _ -> 2 * gigabyte,
+            read_live_bytes = () -> live,
+            measure_live_adjustment = _ -> adjustment)
+        for limit in (3 * gigabyte, 6_500_000_000, 20 * gigabyte)
+            Test.@test preflight(limit; live = 3_500_000_000, adjustment = 0) ==
+                       preflight(limit; live = 1_500_000_000, adjustment = 2 * gigabyte)
+        end
+        # The default adjustment of a real :compact graph is positive and makes
+        # the shortcut's premise hold: compact bytes + adjustment == charge.
+        adjustment = Mycelia._indel_graph_live_adjustment(graph)
+        Test.@test adjustment > 0
+        if EXACT_LAYOUT
+            charge,
+            compact_bytes = without_collection() do
+                (Mycelia._indel_graph_memory_bytes(graph), Int(Base.summarysize(graph)))
+            end
+            Test.@test compact_bytes + adjustment == charge
         end
     end
 end

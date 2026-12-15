@@ -35,9 +35,13 @@ Preserves per-base quality scores for quality-aware assembly algorithms.
 - `type_hint::Union{Nothing,Symbol}=nothing`: Optional alphabet hint (:DNA, :RNA, :AA)
 - `ambiguous_action::Symbol=:dna`: Resolution for ambiguous alphabets (:dna, :rna, :aa, :error)
 - `memory_profile::Symbol=:full`: evidence storage. `:full` keeps per-observation
-  evidence in nested `Dict`s; `:compact` keeps the same evidence in flat arrays
-  (`CompactQualmerVertexData`) with the same accessor results and iteration order;
-  `:lightweight_quality` / `:ultralight_quality` keep aggregates only
+  evidence in nested `Dict`s; `:compact` keeps the same evidence in flat,
+  append-only arrays (`CompactQualmerVertexData`) with the same accessor results
+  and iteration order; `:lightweight_quality` / `:ultralight_quality` keep
+  aggregates only. Unlike `:full`, `:compact` throws `ArgumentError` for
+  `merge_strands!` / `merge_strand_evidence!`, a third double-strand conversion
+  of the same data, quality vectors of different lengths on one vertex or edge,
+  and positions outside `Int32`; graph builders never produce the last two.
 - `min_count::Int=1`: coverage prefilter floor (1 = no-op)
 
 # Returns
