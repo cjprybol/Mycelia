@@ -97,9 +97,16 @@ _qualmer_storage_of(x::CompactQualmerData) = _CompactQualmerStorage(x.table)
 # Interning
 # ============================================================================
 
+# `===` compares `String`s by content, but `Base.summarysize` charges each
+# `String` object it reaches by address, so object identity is the data pointer.
+_compact_same_string_object(a::String, b::String)::Bool = pointer(a) == pointer(b)
+
 function _compact_note_alias!(table::ObservationTable, stored::String, incoming::String)
-    stored === incoming && return nothing
-    table.last_alias === incoming && return nothing
+    _compact_same_string_object(stored, incoming) && return nothing
+    last_alias = table.last_alias
+    if last_alias !== nothing && _compact_same_string_object(last_alias, incoming)
+        return nothing
+    end
     table.alias_string_bytes += sizeof(Int) + sizeof(incoming)
     table.last_alias = incoming
     return nothing
