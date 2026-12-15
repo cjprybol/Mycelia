@@ -88,14 +88,18 @@ happens during graph construction, which is single-threaded per graph.
 - `observation_index::Dict{String, UInt32}`: content-keyed lookup
 - `dataset_ids::Vector{String}` / `dataset_index::Dict{String, UInt16}`: the same
   for dataset IDs
-- `alias_string_bytes::Int`: bytes `Base.summarysize` would charge for distinct
-  `String` objects whose content was already interned (duplicate read IDs). Only
-  the memory gate reads it, to keep its `:full`-equivalent charge from falling
-  below what `:full` holds. `:full` keeps such an object only where it was the
-  first one seen for a vertex, so the charge can exceed the `:full` size by at
-  most this many bytes (and gate decisions can differ only within that band).
-- `last_alias`: the last such alias object, so one object passed for many
-  entries in a row is charged once.
+- `alias_string_bytes::Int`: bytes `Base.summarysize` would charge for the
+  extra `String` objects the equivalent `:full` graph holds: an ID object whose
+  content was already interned under a different object (duplicate read IDs, or
+  the same dataset ID passed as two objects) is a key of the `:full` containers
+  wherever its insertion created the key (a new observation, or a new dataset,
+  on that vertex or edge). Each such object is charged once, when that first
+  happens. Only the memory gate reads it. After vertices or edges are deleted
+  the `:full` graph may no longer hold an object charged here, so the charge can
+  then exceed the `:full` size by at most these bytes (decisions can differ only
+  within that band).
+- `counted_aliases`: the alias objects already charged, by data address (which
+  stays unique because the object is kept here).
 - `build_index`: the transient `_CompactBuildIndex` while a builder holds one.
 """
 mutable struct ObservationTable
@@ -104,12 +108,12 @@ mutable struct ObservationTable
     const dataset_ids::Vector{String}
     const dataset_index::Dict{String, UInt16}
     alias_string_bytes::Int
-    last_alias::Union{Nothing, String}
+    const counted_aliases::Dict{UInt, String}
     build_index::Union{Nothing, _CompactBuildIndex}
 
     function ObservationTable()
-        new(String[], Dict{String, UInt32}(), String[], Dict{String, UInt16}(), 0, nothing,
-            nothing)
+        new(String[], Dict{String, UInt32}(), String[], Dict{String, UInt16}(), 0,
+            Dict{UInt, String}(), nothing)
     end
 end
 

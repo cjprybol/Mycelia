@@ -231,14 +231,16 @@ end
 Test.@testset "compact qualmer profile: :full-equivalent memory gate" begin
     Test.@testset "stress graphs with large containers" begin
         for (name, (full_graph, compact_graph)) in conversion_pairs(hub_reads(seed = 5), 5)
+            # (Unfolding a canonical graph leaves some vertices without evidence.)
             observations_slots = maximum(
-                label -> maximum(length(observations.slots)
-                for observations in values(full_graph[label].evidence)),
+                label -> maximum((length(observations.slots)
+                                  for observations in values(full_graph[label].evidence));
+                    init = 0),
                 MetaGraphsNext.labels(full_graph))
             set_slots = maximum(
-                label -> maximum(length(entries.dict.slots)
-                for observations in values(full_graph[label].evidence)
-                for entries in values(observations)),
+                label -> maximum((length(entries.dict.slots)
+                                  for observations in values(full_graph[label].evidence)
+                                  for entries in values(observations)); init = 0),
                 MetaGraphsNext.labels(full_graph))
             # Containers must grow past 16 slots, or this tests nothing new.
             Test.@test observations_slots >= 256
@@ -285,14 +287,15 @@ Test.@testset "compact qualmer profile: :full-equivalent memory gate" begin
             memory_profile = :compact)
         full_bytes, compact_charge,
         compact_bytes = check_gate_inputs(
-            full_graph, compact_graph; exact = duplicate_every == 0)
+            full_graph, compact_graph)
         if duplicate_every == 0
             Test.@test check_gate_decisions(
                 full_graph, compact_graph, full_bytes, compact_bytes) > 0
         else
-            # A duplicated read ID leaves a second String object in the :full
-            # graph only where it was the first seen for a vertex; the charge
-            # counts every one, so it exceeds :full by at most those bytes.
+            # A duplicated read ID is a second String object, which :full holds
+            # wherever it created a container key; the charge includes exactly
+            # those objects (equality is checked above), and in any case
+            # exceeds :full by at most their bytes.
             table = compact_graph[first(MetaGraphsNext.labels(compact_graph))].table
             Test.@test table.alias_string_bytes > 0
             if EXACT_LAYOUT

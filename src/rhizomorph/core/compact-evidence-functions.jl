@@ -149,18 +149,24 @@ end
 # `String` object it reaches by address, so object identity is the data pointer.
 _compact_same_string_object(a::String, b::String)::Bool = pointer(a) == pointer(b)
 
-function _compact_note_alias!(table::ObservationTable, stored::String, incoming::String)
-    _compact_same_string_object(stored, incoming) && return nothing
-    last_alias = table.last_alias
-    if last_alias !== nothing && _compact_same_string_object(last_alias, incoming)
-        return nothing
-    end
-    table.alias_string_bytes += sizeof(Int) + sizeof(incoming)
-    table.last_alias = incoming
+# `incoming` when it is a different object from the interned `stored`, else
+# `nothing`.
+function _compact_alias(stored::String, incoming::String)::Union{Nothing, String}
+    return _compact_same_string_object(stored, incoming) ? nothing : incoming
+end
+
+# Charge an alias object once: `:full` holds it as a container key (see
+# `ObservationTable`).
+function _compact_charge_alias!(table::ObservationTable, alias::String)
+    key = UInt(pointer(alias))
+    haskey(table.counted_aliases, key) && return nothing
+    table.counted_aliases[key] = alias
+    table.alias_string_bytes += sizeof(Int) + sizeof(alias)
     return nothing
 end
 
-function _compact_intern_observation!(table::ObservationTable, id::String)::UInt32
+# (index, alias object or `nothing`)
+function _compact_intern_observation!(table::ObservationTable, id::String)
     index = get(table.observation_index, id, UInt32(0))
     if index == UInt32(0)
         length(table.observation_ids) < typemax(UInt32) || throw(ArgumentError(
@@ -168,13 +174,13 @@ function _compact_intern_observation!(table::ObservationTable, id::String)::UInt
         push!(table.observation_ids, id)
         index = UInt32(length(table.observation_ids))
         table.observation_index[id] = index
-    else
-        _compact_note_alias!(table, table.observation_ids[index], id)
+        return (index, nothing)
     end
-    return index
+    return (index, _compact_alias(table.observation_ids[index], id))
 end
 
-function _compact_intern_dataset!(table::ObservationTable, id::String)::UInt16
+# (index, alias object or `nothing`)
+function _compact_intern_dataset!(table::ObservationTable, id::String)
     index = get(table.dataset_index, id, UInt16(0))
     if index == UInt16(0)
         length(table.dataset_ids) < typemax(UInt16) || throw(ArgumentError(
@@ -182,10 +188,9 @@ function _compact_intern_dataset!(table::ObservationTable, id::String)::UInt16
         push!(table.dataset_ids, id)
         index = UInt16(length(table.dataset_ids))
         table.dataset_index[id] = index
-    else
-        _compact_note_alias!(table, table.dataset_ids[index], id)
+        return (index, nothing)
     end
-    return index
+    return (index, _compact_alias(table.dataset_ids[index], id))
 end
 
 # Table index of `dataset_id`, or 0 when it was never interned. Entries never
@@ -389,13 +394,21 @@ end
 # Add `candidate` (its `first_of_observation` is recomputed) with quality bytes
 # from `source`, unless an equal entry is already stored.
 function _compact_insert!(x::CompactQualmerData, candidate, source::_QualitySource,
-        width::Int)
+        width::Int; dataset_alias::Union{Nothing, String} = nothing,
+        observation_alias::Union{Nothing, String} = nothing)
     _compact_check_layout(x)
     if isempty(x.entries)
         x.quality_width = UInt32(width)
     end
     first, duplicate = _compact_find(x, candidate, source, width)
     duplicate && return x
+    if first && observation_alias !== nothing
+        _compact_charge_alias!(x.table, observation_alias)
+    end
+    if dataset_alias !== nothing &&
+       !any(stored -> stored.dataset == candidate.dataset, x.entries)
+        _compact_charge_alias!(x.table, dataset_alias)
+    end
     entries = x.entries
     quality = x.quality
     push!(entries, _compact_with_first(candidate, first))
@@ -446,11 +459,12 @@ function add_evidence!(
     width = length(scores)
     _compact_check_width(vertex, width, "vertex")
     table = vertex.table
-    dataset = _compact_intern_dataset!(table, dataset_id)
-    observation = _compact_intern_observation!(table, observation_id)
+    dataset, dataset_alias = _compact_intern_dataset!(table, dataset_id)
+    observation, observation_alias = _compact_intern_observation!(table, observation_id)
     candidate = CompactQualityEntry(observation, position, dataset, false, entry.strand)
     return _compact_insert!(vertex, candidate,
-        _QualitySource(scores, 0, scores, 0, false), width)
+        _QualitySource(scores, 0, scores, 0, false), width;
+        dataset_alias = dataset_alias, observation_alias = observation_alias)
 end
 
 """
@@ -473,12 +487,13 @@ function add_evidence!(
     length(to_scores) == width || _compact_width_error("edge to", width, length(to_scores))
     _compact_check_width(edge, width, "edge")
     table = edge.table
-    dataset = _compact_intern_dataset!(table, dataset_id)
-    observation = _compact_intern_observation!(table, observation_id)
+    dataset, dataset_alias = _compact_intern_dataset!(table, dataset_id)
+    observation, observation_alias = _compact_intern_observation!(table, observation_id)
     candidate = CompactEdgeQualityEntry(observation, from_position, to_position, dataset,
         false, entry.strand)
     return _compact_insert!(edge, candidate,
-        _QualitySource(from_scores, 0, to_scores, 0, false), width)
+        _QualitySource(from_scores, 0, to_scores, 0, false), width;
+        dataset_alias = dataset_alias, observation_alias = observation_alias)
 end
 
 # ============================================================================
@@ -1377,9 +1392,10 @@ data excluded (topology and label tables, which the two profiles share), plus
 `_compact_full_data_bytes`.
 
 On Julia 1.10 it is exact when no collection runs during either walk (a
-collection can only make the `:full` walk report less) and read IDs are unique;
-with duplicated read IDs it can exceed the `:full` value by at most the table's
-`alias_string_bytes`, never fall below it. On other versions it is measured on
+collection can only make the `:full` walk report less), including duplicated
+read IDs (see `ObservationTable`); after vertices or edges are deleted it can
+exceed the `:full` value by at most the table's `alias_string_bytes`, never fall
+below it. On other versions it is measured on
 materialized `:full` objects and can only exceed the `:full` value.
 """
 function _compact_full_equivalent_summarysize(graph::MetaGraphsNext.MetaGraph)::Int

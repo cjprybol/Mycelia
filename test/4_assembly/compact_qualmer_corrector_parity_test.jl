@@ -109,11 +109,11 @@ Test.@testset "compact qualmer profile: :iterative corrector output matches :ful
         end
         Test.@test !isempty(full.result.contigs)
 
-        # Prove each run used its profile. The contigs come from the corrector's
-        # final-pass graph when it is reused, so with reuse the result graph's
-        # vertex type is the type the corrector built.
-        Test.@test full_stats["reassembly_graph_reused"] == true
-        Test.@test compact_stats["reassembly_graph_reused"] == true
+        # Prove each run used its profile: the contig graph (the corrector's
+        # final-pass graph when it is reused, a rebuild otherwise) has the
+        # profile's vertex type. The corrector itself is checked directly below.
+        Test.@test full_stats["reassembly_graph_reused"] ==
+                   compact_stats["reassembly_graph_reused"]
         vertex_type(result) = valtype(result.graph.vertex_properties).parameters[2]
         Test.@test full.result.graph !== nothing
         Test.@test compact.result.graph !== nothing
@@ -139,5 +139,33 @@ Test.@testset "compact qualmer profile: :iterative corrector output matches :ful
             @info "assembly_stats fields differing between profiles" differing
         Test.@test Set(keys(comparable_stats(compact_stats))) ==
                    Set(keys(comparable_stats(full_stats)))
+    end
+
+    Test.@testset "the corrector builds its pass graphs with the requested profile" begin
+        records = fixtures[1].records
+        runs = Dict{Symbol, Any}()
+        for profile in (:full, :compact)
+            runs[profile] = mktempdir() do directory
+                input = joinpath(directory, "reads.fastq")
+                open(input, "w") do io
+                    writer = FASTX.FASTQ.Writer(io)
+                    for record in records
+                        write(writer, record)
+                    end
+                    close(writer)
+                end
+                result = Mycelia.mycelia_iterative_assemble(input; max_k = 15,
+                    k_ladder = [15], max_iterations_per_k = 1, graph_mode = :doublestrand,
+                    qualmer_memory_profile = profile, verbose = false,
+                    enable_checkpointing = false,
+                    output_dir = joinpath(directory, "corrector"))
+                final_graph = result[:final_graph]
+                (vertex_type = valtype(final_graph.vertex_properties).parameters[2],
+                    corrected = read(result[:metadata][:final_fastq_file], String))
+            end
+        end
+        Test.@test runs[:full].vertex_type <: Mycelia.Rhizomorph.QualmerVertexData
+        Test.@test runs[:compact].vertex_type <: Mycelia.Rhizomorph.CompactQualmerVertexData
+        Test.@test runs[:compact].corrected == runs[:full].corrected
     end
 end
