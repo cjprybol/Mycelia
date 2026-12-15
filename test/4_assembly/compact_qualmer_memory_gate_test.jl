@@ -2,12 +2,14 @@
 # `qualmer_memory_profile = :compact` as under `:full`, so a `:compact` graph is
 # charged the bytes the same evidence occupies under `:full`, computed from
 # counts, never its own smaller size. These tests require:
-#   - the `Dict` slot model behind that charge to match Julia's `Dict`;
 #   - `_indel_graph_memory_lower_bound` to be EQUAL under both profiles;
 #   - `_indel_graph_memory_bytes(compact)` to EQUAL `Base.summarysize` of the
 #     `:full` graph when no collection runs during the walks (unique read IDs),
 #     and never to fall below it (duplicated read IDs);
-#   - every gate decision on the same live-heap reading to be identical.
+#   - every gate decision on the same live-heap reading to be identical;
+#   - the same on a stress graph whose containers grow far past their initial
+#     16 slots (a hub k-mer seen by every read, many entries per read), where
+#     Julia's probe-length rehash makes slot counts depend on key hashes.
 #
 # Run directly:
 #   julia --project=. test/4_assembly/compact_qualmer_memory_gate_test.jl
@@ -61,6 +63,25 @@ function memory_gate_reads(; seed::Int, genome_length::Int = 300, read_length::I
 end
 
 """
+Reads of one region that opens with a 30-base homopolymer, so one k-mer occurs
+many times per read (large evidence `Set`s) and is seen by every read (a large
+observation `Dict`). Substitutions only; unique identifiers.
+"""
+function hub_reads(; seed::Int, n_reads::Int = 150, error_rate::Float64 = 0.03)
+    rng = StableRNGs.StableRNG(seed)
+    bases = ('A', 'C', 'G', 'T')
+    region = repeat('A', 30) * String([rand(rng, bases) for _ in 1:90])
+    records = FASTX.FASTQ.Record[]
+    for read_index in 1:n_reads
+        sequence = String([rand(rng) < error_rate ? rand(rng, bases) : base
+                           for base in region])
+        quality = String([Char(33 + rand(rng, 2:41)) for _ in sequence])
+        push!(records, FASTX.FASTQ.Record("hub_read_$(read_index)", sequence, quality))
+    end
+    return records
+end
+
+"""
 Run `f` with garbage collection disabled. `Base.summarysize` identifies objects
 by address, and a collection during its walk can let a boxed temporary reuse a
 seen address and skip a subtree, so exact byte comparisons need collection off.
@@ -75,27 +96,32 @@ function without_collection(f)
 end
 
 Test.@testset "compact qualmer profile: :full-equivalent memory gate" begin
-    Test.@testset "Dict slot model matches Julia's Dict" begin
-        for n in 0:1500
-            dict = Dict{String, Nothing}()
-            for i in 1:n
-                dict["key_$(i)"] = nothing
-            end
-            Test.@test length(dict.slots) ==
-                       Mycelia.Rhizomorph._compact_dict_slots_after(16, 0, n)
+    Test.@testset "stress graph with large containers, $(mode)" for mode in (
+        :singlestrand, :doublestrand)
+        records = hub_reads(seed = 5)
+        full_graph = Mycelia.Rhizomorph.build_qualmer_graph(records, 5; mode = mode,
+            memory_profile = :full)
+        compact_graph = Mycelia.Rhizomorph.build_qualmer_graph(records, 5; mode = mode,
+            memory_profile = :compact)
+        # The fixture must grow containers past 16 slots, or it tests nothing new.
+        largest_observations = maximum(
+            label -> maximum(length(observations.slots)
+            for observations in values(full_graph[label].evidence)),
+            MetaGraphsNext.labels(full_graph))
+        largest_set = maximum(
+            label -> maximum(length(entries.dict.slots)
+            for observations in values(full_graph[label].evidence)
+            for entries in values(observations)),
+            MetaGraphsNext.labels(full_graph))
+        Test.@test largest_observations >= 256
+        Test.@test largest_set >= 64
+        Test.@test Mycelia._indel_graph_memory_lower_bound(compact_graph) ==
+                   Mycelia._indel_graph_memory_lower_bound(full_graph)
+        full_bytes, compact_charge = without_collection() do
+            (Int(Base.summarysize(full_graph)),
+                Mycelia._indel_graph_memory_bytes(compact_graph))
         end
-        for presized in (0, 1, 5, 10, 11, 43, 200), extra in (0, 1, 7, 60, 900)
-
-            dict = sizehint!(Dict{String, Nothing}(), presized)
-            Test.@test length(dict.slots) ==
-                       Mycelia.Rhizomorph._compact_presized_slots(presized)
-            for i in 1:(presized + extra)
-                dict["key_$(i)"] = nothing
-            end
-            Test.@test length(dict.slots) == Mycelia.Rhizomorph._compact_dict_slots_after(
-                Mycelia.Rhizomorph._compact_presized_slots(presized), presized,
-                presized + extra)
-        end
+        Test.@test compact_charge == full_bytes
     end
 
     Test.@testset "graph charge, $(mode), k=$(k), duplicate_every=$(duplicate_every)" for mode in

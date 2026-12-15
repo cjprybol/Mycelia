@@ -1,10 +1,10 @@
 # End-to-end parity of `qualmer_memory_profile = :compact` with `:full` on the
 # `:iterative` corrector (`:scalable` strategy): corrected reads, contigs, FASTQ
-# contigs and `assembly_stats` must be byte-identical, apart from the
-# `qualmer_memory_profile` field itself and fields that differ between two
-# `:full` runs of the same input (wall-clock timings and run-local paths). One
-# fixture is ONT-like with indels and exercises the indel decode; one is
-# Illumina-like (substitutions only).
+# contigs and `assembly_stats` must be byte-identical, apart from the profile
+# field (if recorded) and `assembly_date`, the one field that also differs
+# between two `:full` runs of the same input. One fixture is ONT-like with
+# indels and exercises the indel decode; one is Illumina-like (substitutions
+# only).
 #
 # Run directly:
 #   julia --project=. test/4_assembly/compact_qualmer_corrector_parity_test.jl
@@ -17,7 +17,8 @@ import StableRNGs
 """
 Reads from a random genome with substitution, insertion and deletion errors at
 `error_rate` (`indel_fraction` of the errors are indels), half
-reverse-complemented, with random per-base Phred qualities.
+reverse-complemented. Per-base Phred qualities are drawn from `quality_range`,
+or are a constant Q15 when it is `nothing`.
 """
 function corrector_parity_reads(; seed::Int, genome_length::Int = 800,
         read_length::Int = 150, coverage::Int = 20, error_rate::Float64 = 0.06,
@@ -51,29 +52,30 @@ function corrector_parity_reads(; seed::Int, genome_length::Int = 800,
             end
         end
         sequence = String(observed)
-        quality = String([Char(33 + rand(rng, quality_range)) for _ in sequence])
+        quality = quality_range === nothing ? repeat(Char(15 + 33), length(sequence)) :
+                  String([Char(33 + rand(rng, quality_range)) for _ in sequence])
         push!(records, FASTX.FASTQ.Record("read_$(read_index)", sequence, quality))
     end
     return records
 end
 
-# Fields that differ between two `:full` runs of the same input: elapsed times
-# and the run's own output paths. Every other field must match.
-const RUN_LOCAL_STATS_PATTERN = r"(time|seconds|elapsed|_path$|fastq$|_dir$)"
+# `assembly_date` is the wall-clock stamp of the run, the only field that differs
+# between two `:full` runs of the same input; the profile itself is allowed to
+# differ. Every other field must match.
+const NON_OUTPUT_STATS = ("assembly_date", "qualmer_memory_profile")
 
 function comparable_stats(stats::AbstractDict)
-    return Dict(key => value
-    for (key, value) in stats
-    if key != "qualmer_memory_profile" && !occursin(RUN_LOCAL_STATS_PATTERN, key))
+    return Dict(key => value for (key, value) in stats if !(key in NON_OUTPUT_STATS))
 end
 
-function corrector_run(records, profile::Symbol; k::Int, sequencing_tech::Symbol)
+function corrector_run(records; qualmer_memory_profile::Symbol, k::Int,
+        sequencing_tech::Symbol)
     return mktempdir() do output_dir
         result = Mycelia.Rhizomorph.assemble_genome(records; k = k,
             corrector = :iterative, strategy = :scalable,
             sequencing_tech = sequencing_tech, verbose = false,
             reassembly_k_policy = :fixed, output_dir = output_dir,
-            qualmer_memory_profile = profile)
+            qualmer_memory_profile = qualmer_memory_profile)
         corrected = read(joinpath(output_dir, "corrected.fastq"), String)
         (; result, corrected)
     end
@@ -82,23 +84,22 @@ end
 Test.@testset "compact qualmer profile: :iterative corrector output matches :full" begin
     fixtures = [
         (name = "nanopore, indels", sequencing_tech = :nanopore, k = 15,
-            records = corrector_parity_reads(seed = 2026, error_rate = 0.06)),
+            records = corrector_parity_reads(seed = 2026, error_rate = 0.06,
+                quality_range = nothing)),
         (name = "illumina, substitutions", sequencing_tech = :illumina, k = 15,
             records = corrector_parity_reads(seed = 2027, error_rate = 0.01,
                 indel_fraction = 0.0, quality_range = 20:40))
     ]
     Test.@testset "$(fixture.name)" for fixture in fixtures
-        full = corrector_run(fixture.records, :full; k = fixture.k,
-            sequencing_tech = fixture.sequencing_tech)
-        full_again = corrector_run(fixture.records, :full; k = fixture.k,
-            sequencing_tech = fixture.sequencing_tech)
-        compact = corrector_run(fixture.records, :compact; k = fixture.k,
-            sequencing_tech = fixture.sequencing_tech)
+        full = corrector_run(fixture.records; qualmer_memory_profile = :full,
+            k = fixture.k, sequencing_tech = fixture.sequencing_tech)
+        full_again = corrector_run(fixture.records; qualmer_memory_profile = :full,
+            k = fixture.k, sequencing_tech = fixture.sequencing_tech)
+        compact = corrector_run(fixture.records; qualmer_memory_profile = :compact,
+            k = fixture.k, sequencing_tech = fixture.sequencing_tech)
         full_stats = full.result.assembly_stats
         compact_stats = compact.result.assembly_stats
 
-        Test.@test full_stats["qualmer_memory_profile"] == "full"
-        Test.@test compact_stats["qualmer_memory_profile"] == "compact"
         if fixture.sequencing_tech == :nanopore
             # The fixture must reach the indel decode, or it pins nothing there.
             Test.@test full_stats["indel_attempted"] > 0
@@ -123,8 +124,9 @@ Test.@testset "compact qualmer profile: :iterative corrector output matches :ful
         differing = [key
                      for key in union(keys(full_stats), keys(compact_stats))
                      if !isequal(get(full_stats, key, nothing), get(compact_stats, key, nothing))]
-        isempty(setdiff(differing, ["qualmer_memory_profile"])) ||
+        isempty(setdiff(differing, NON_OUTPUT_STATS)) ||
             @info "assembly_stats fields differing between profiles" differing
-        Test.@test issubset(keys(comparable_stats(full_stats)), keys(compact_stats))
+        Test.@test Set(keys(comparable_stats(compact_stats))) ==
+                   Set(keys(comparable_stats(full_stats)))
     end
 end

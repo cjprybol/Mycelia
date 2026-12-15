@@ -633,8 +633,10 @@ _copy_evidence_data(x::CompactQualmerData) = _compact_rebuilt_copy(x, x.entries,
 """
     _move_evidence_containers(x::CompactQualmerData)
 
-Like `_copy_evidence_data`, recording the same rebuild. `x` must not be used
-afterwards (as for `:full`).
+Same as `_copy_evidence_data`, recording the same rebuild. The arrays are
+copied, not taken, so `x` stays valid: the double-strand conversion reads each
+input vertex's flipped entries from `x` after this call
+(`_compact_add_flipped_evidence!`).
 """
 function _move_evidence_containers(x::CompactQualmerData)
     return _compact_rebuilt_copy(x, x.entries, x.quality)
@@ -874,7 +876,7 @@ end
     get_vertex_joint_quality(vertex::CompactQualmerVertexData, dataset_id::String)
 
 Per-position joint Phred (sum across the dataset's entries, clamped to 255), as
-for `:full`; allocates only the result.
+for `:full`; allocates nothing per entry.
 """
 function get_vertex_joint_quality(x::CompactQualmerVertexData, dataset_id::String)
     fallback = (data, id) -> invoke(get_vertex_joint_quality, Tuple{Any, String}, data, id)
@@ -928,25 +930,15 @@ get_vertex_min_quality(::CompactQualmerEdgeData, ::String) = nothing
 # :full-equivalent memory charge
 # ============================================================================
 
-# Slot count of a `Dict` (Julia 1.10 growth rule: after an insertion that makes
-# `3 * count > 2 * slots`, rehash to `_tablesz(4 * count)`, or `2 * count` past
-# 64000 entries) that holds `from_count` keys in `slots` slots after it grows to
-# `to_count` keys by insertion. Ignores the rare rehash `ht_keyindex2_shorthash!`
-# triggers when a probe sequence grows too long.
-function _compact_dict_slots_after(slots::Int, from_count::Int, to_count::Int)::Int
-    count = from_count
-    while true
-        threshold = max(fld(2 * slots, 3) + 1, count + 1)
-        threshold > to_count && return slots
-        slots = Base._tablesz(threshold > 64000 ? 2 * threshold : 4 * threshold)
-        count = threshold
-    end
-end
-
+# A `Dict` (or `Set`) created empty has 16 slots and keeps them through 10 keys:
+# it grows only on the insertion that makes `3 * count > 2 * slots`, and a probe
+# for a free slot cannot run past `maxallowedprobe = 16` while at least six of its
+# 16 slots are free. A `sizehint!` for at most 10 keys also leaves 16 slots.
+# Larger containers can also grow when a probe sequence runs too long, which
+# depends on the keys' hashes, so their slot counts are taken from a replay of
+# the same insertions (exact by construction) rather than computed.
 const _COMPACT_EMPTY_DICT_SLOTS = 16
-
-# Slots of `sizehint!(Dict{String, V}(), count)` (an empty 16-slot `Dict`).
-_compact_presized_slots(count::Int)::Int = Base._tablesz(cld(3 * count, 2))
+const _COMPACT_SMALL_DICT_KEYS = 10
 
 const _COMPACT_ARRAY_HEADER_BYTES = 4 * sizeof(Int) + 8
 
@@ -985,14 +977,29 @@ function _compact_pair_size(entries, i::Int)::Int
     return size
 end
 
-# Distinct observations of `dataset` among the first `last_index` entries.
-function _compact_prefix_observations(entries, dataset::UInt16, last_index::Int)::Int
+# Distinct observations of `dataset` in `x`.
+function _compact_dataset_observations(x::CompactQualmerData, dataset::UInt16)::Int
     count = 0
-    @inbounds for i in 1:last_index
-        stored = entries[i]
+    @inbounds for stored in x.entries
         (stored.dataset == dataset && stored.first_of_observation) && (count += 1)
     end
     return count
+end
+
+# Slots of the `Set` `:full` grows for the (dataset, observation) pair of entry
+# `i`, which holds `pair_size` entries.
+function _compact_set_slots(x::CompactQualmerData, i::Int, pair_size::Int)::Int
+    pair_size <= _COMPACT_SMALL_DICT_KEYS && return _COMPACT_EMPTY_DICT_SLOTS
+    entries = x.entries
+    stored = entries[i]
+    entry_set = Set{_compact_full_entry_type(x)}()
+    for j in eachindex(entries)
+        candidate = entries[j]
+        (candidate.observation == stored.observation &&
+         candidate.dataset == stored.dataset) || continue
+        push!(entry_set, _compact_quality_entry(x, j))
+    end
+    return length(entry_set.dict.slots)
 end
 
 """
@@ -1009,10 +1016,11 @@ counts without building them:
   immutable element out of an array: one `Set` wrapper per observation and one
   entry struct per entry.
 
-Container sizes follow the `:full` history: the dataset `Dict` and every `Set`
-grow from empty by insertion, and an observation `Dict` is re-created with
-`sizehint!` at each recorded rebuild mark. Observation-ID and dataset-ID strings
-are charged separately (`_compact_full_string_bytes`), once per graph.
+Container sizes follow the `:full` history: a container with at most 10 keys has
+16 slots; a larger one is replayed (keys-only for the dataset and observation
+`Dict`s, including the `sizehint!` rebuild at each mark; the pair's entries for a
+`Set`) and its slot count read off. Observation-ID and dataset-ID strings are
+charged separately (`_compact_full_string_bytes`), once per graph.
 """
 function _compact_full_evidence_bytes(x::CompactQualmerData)::Tuple{Int, Int}
     entries = x.entries
@@ -1030,7 +1038,7 @@ function _compact_full_evidence_bytes(x::CompactQualmerData)::Tuple{Int, Int}
         stored.first_of_observation || continue
         # One `Set` per (dataset, observation) pair, grown from empty.
         pair_size = _compact_pair_size(entries, i)
-        set_slots = _compact_dict_slots_after(_COMPACT_EMPTY_DICT_SLOTS, 0, pair_size)
+        set_slots = _compact_set_slots(x, i, pair_size)
         containers += _compact_dict_bytes(E, Nothing, set_slots) + pair_size * entry_payload
         boxes += sizeof(Set{E}) + pair_size * sizeof(E)
         # One observation `Dict` per dataset, charged at the dataset's first entry.
@@ -1044,22 +1052,13 @@ function _compact_full_evidence_bytes(x::CompactQualmerData)::Tuple{Int, Int}
         end
         is_first_of_dataset || continue
         datasets += 1
-        slots = _COMPACT_EMPTY_DICT_SLOTS
-        count = 0
-        for mark in x.rebuild_marks
-            mark == 0 && break
-            at_mark = _compact_prefix_observations(entries, dataset, Int(mark))
-            slots = _compact_dict_slots_after(slots, count, at_mark)
-            if at_mark > 0
-                slots = _compact_presized_slots(at_mark)
-            end
-            count = at_mark
-        end
-        final_count = _compact_prefix_observations(entries, dataset, length(entries))
-        slots = _compact_dict_slots_after(slots, count, final_count)
+        observations = _compact_dataset_observations(x, dataset)
+        slots = observations <= _COMPACT_SMALL_DICT_KEYS ? _COMPACT_EMPTY_DICT_SLOTS :
+                length(_compact_observation_key_order(x, dataset).slots)
         containers += _compact_dict_bytes(String, Set{E}, slots)
     end
-    dataset_slots = _compact_dict_slots_after(_COMPACT_EMPTY_DICT_SLOTS, 0, datasets)
+    dataset_slots = datasets <= _COMPACT_SMALL_DICT_KEYS ? _COMPACT_EMPTY_DICT_SLOTS :
+                    length(_compact_dataset_key_order(x).slots)
     containers += _compact_dict_bytes(String, Dict{String, Set{E}}, dataset_slots)
     return (containers, boxes)
 end
@@ -1134,8 +1133,9 @@ what the `:full` vertex and edge data would add (the wider inline vertex tuples,
 the boxed copies the walk charges, the evidence containers and the ID strings).
 
 Exact on Julia 1.10 when no collection runs during either walk (a collection can
-only make the `:full` walk report less), apart from the rare probe-length rehash
-noted at `_compact_dict_slots_after`.
+only make the `:full` walk report less) and read IDs are unique; with duplicated
+read IDs it can exceed the `:full` value (see `ObservationTable`), never fall
+below it.
 """
 function _compact_full_equivalent_summarysize(graph::MetaGraphsNext.MetaGraph)::Int
     topology = Int(Base.summarysize(graph;
