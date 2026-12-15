@@ -154,13 +154,14 @@ Test.@testset "compact qualmer profile: :iterative corrector output matches :ful
                     end
                     close(writer)
                 end
-                result = Mycelia.mycelia_iterative_assemble(input; max_k = 15,
-                    k_ladder = [15], max_iterations_per_k = 1, graph_mode = :doublestrand,
+                result = Mycelia.mycelia_iterative_assemble(input; max_k = 53,
+                    n_k_rungs = 1, max_iterations_per_k = 1, graph_mode = :doublestrand,
                     qualmer_memory_profile = profile, verbose = false,
                     enable_checkpointing = false,
                     output_dir = joinpath(directory, "corrector"))
                 final_graph = result[:final_graph]
-                (vertex_type = valtype(final_graph.vertex_properties).parameters[2],
+                (vertex_type = final_graph === nothing ? Nothing :
+                               valtype(final_graph.vertex_properties).parameters[2],
                     corrected = read(result[:metadata][:final_fastq_file], String))
             end
         end
