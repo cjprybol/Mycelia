@@ -415,6 +415,9 @@ alongside k-mer observations.
 - `dataset_id::String="dataset_01"`: Dataset identifier for evidence tracking
 - `type_hint::Union{Nothing,Symbol}=nothing`: Optional alphabet hint (:DNA, :RNA, :AA)
 - `ambiguous_action::Symbol=:dna`: Resolution for ambiguous alphabets (:dna, :rna, :aa, :error)
+- `memory_profile::Symbol=:full`: per-observation evidence storage, `:full`
+  (`QualmerVertexData`) or `:compact` (`CompactQualmerVertexData`, same evidence
+  in flat arrays)
 
 # Returns
 - `MetaGraphsNext.MetaGraph`: Strand-specific qualmer graph with quality-aware evidence
@@ -426,11 +429,13 @@ function build_qualmer_graph_singlestrand(
         type_hint::Union{Nothing, Symbol} = nothing,
         ambiguous_action::Symbol = :dna,
         min_count::Int = 1,
-        count_canonical::Bool = false
+        count_canonical::Bool = false,
+        memory_profile::Symbol = :full
 )
     if isempty(records)
         throw(ArgumentError("Cannot build graph from empty record set"))
     end
+    storage = _qualmer_storage(memory_profile)
 
     sequence_alphabet = _infer_sequence_alphabet(
         records;
@@ -449,13 +454,13 @@ function build_qualmer_graph_singlestrand(
     # Dispatch to type-stable core function
     if sequence_alphabet == :DNA
         return _build_qualmer_graph_core(records, Val(k), Kmers.DNAKmer{k}, dataset_id;
-            min_count = min_count, count_canonical = count_canonical)
+            min_count = min_count, count_canonical = count_canonical, storage = storage)
     elseif sequence_alphabet == :RNA
         return _build_qualmer_graph_core(records, Val(k), Kmers.RNAKmer{k}, dataset_id;
-            min_count = min_count, count_canonical = count_canonical)
+            min_count = min_count, count_canonical = count_canonical, storage = storage)
     elseif sequence_alphabet == :AA
         return _build_qualmer_graph_core(records, Val(k), Kmers.AAKmer{k}, dataset_id;
-            min_count = min_count, count_canonical = count_canonical)
+            min_count = min_count, count_canonical = count_canonical, storage = storage)
     else
         error("Unsupported sequence type for qualmer graph: $sequence_alphabet")
     end
@@ -473,7 +478,8 @@ function _build_qualmer_graph_core(
         ::Type{KmerType},
         dataset_id::String;
         min_count::Int = 1,
-        count_canonical::Bool = false
+        count_canonical::Bool = false,
+        storage::Union{_FullQualmerStorage, _CompactQualmerStorage} = _FullQualmerStorage()
 ) where {K, KmerType <: Kmers.Kmer}
     min_count >= 1 ||
         throw(ArgumentError("min_count must be >= 1, got $(min_count)"))
@@ -518,8 +524,8 @@ function _build_qualmer_graph_core(
     graph = MetaGraphsNext.MetaGraph(
         Graphs.DiGraph();
         label_type = ActualKmerType,
-        vertex_data_type = QualmerVertexData{ActualKmerType},
-        edge_data_type = QualmerEdgeData,
+        vertex_data_type = _qualmer_vertex_type(storage, ActualKmerType),
+        edge_data_type = _qualmer_edge_type(storage),
         weight_function = compute_edge_weight
     )
 
@@ -578,7 +584,7 @@ function _build_qualmer_graph_core(
 
             # Create vertex if it doesn't exist
             if !haskey(graph, kmer)
-                vertex_data = QualmerVertexData(kmer)
+                vertex_data = _new_qualmer_vertex(storage, kmer)
                 graph[kmer] = vertex_data
             end
 
@@ -611,7 +617,7 @@ function _build_qualmer_graph_core(
             if dst_pos == src_pos + 1
                 # Create edge if it doesn't exist
                 if !haskey(graph, src_kmer, dst_kmer)
-                    edge_data = QualmerEdgeData()
+                    edge_data = _new_qualmer_edge(storage)
                     graph[src_kmer, dst_kmer] = edge_data
                 end
 
@@ -655,7 +661,8 @@ function build_qualmer_graph_doublestrand(
         dataset_id::String = "dataset_01",
         type_hint::Union{Nothing, Symbol} = nothing,
         ambiguous_action::Symbol = :dna,
-        min_count::Int = 1
+        min_count::Int = 1,
+        memory_profile::Symbol = :full
 )
     if isempty(records)
         throw(ArgumentError("Cannot build graph from empty record set"))
@@ -670,7 +677,8 @@ function build_qualmer_graph_doublestrand(
         type_hint = type_hint,
         ambiguous_action = ambiguous_action,
         min_count = min_count,
-        count_canonical = true
+        count_canonical = true,
+        memory_profile = memory_profile
     )
 
     # Convert to doublestrand representation (replicate vertices/edges). The
@@ -712,7 +720,8 @@ function add_observations_to_graph!(
         KmerType = typeof(first(MetaGraphsNext.labels(graph)))
         first_label = first(MetaGraphsNext.labels(graph))
         vertex_data = graph[first_label]
-        is_quality_aware = vertex_data isa QualmerVertexData
+        is_quality_aware = vertex_data isa AnyQualmerVertexData
+        qualmer_storage = _qualmer_storage_of(vertex_data)
     else
         # Empty graph - need to infer from first record
         error("Cannot add observations to empty graph. Use build_*_graph_singlestrand instead.")
@@ -766,7 +775,7 @@ function add_observations_to_graph!(
             # Create vertex if it doesn't exist
             if !haskey(graph, kmer)
                 if is_quality_aware
-                    vertex_data = QualmerVertexData(kmer)
+                    vertex_data = _new_qualmer_vertex(qualmer_storage, kmer)
                 else
                     vertex_data = KmerVertexData(kmer)
                 end
@@ -796,7 +805,7 @@ function add_observations_to_graph!(
                 # Create edge if it doesn't exist
                 if !haskey(graph, src_kmer, dst_kmer)
                     if is_quality_aware
-                        edge_data = QualmerEdgeData()
+                        edge_data = _new_qualmer_edge(qualmer_storage)
                     else
                         edge_data = KmerEdgeData()
                     end
@@ -936,7 +945,8 @@ function build_qualmer_graph_canonical(
         dataset_id::String = "dataset_01",
         type_hint::Union{Nothing, Symbol} = nothing,
         ambiguous_action::Symbol = :dna,
-        min_count::Int = 1
+        min_count::Int = 1,
+        memory_profile::Symbol = :full
 )
     if isempty(records)
         throw(ArgumentError("Cannot build graph from empty record set"))
@@ -951,7 +961,8 @@ function build_qualmer_graph_canonical(
         type_hint = type_hint,
         ambiguous_action = ambiguous_action,
         min_count = min_count,
-        count_canonical = true
+        count_canonical = true,
+        memory_profile = memory_profile
     )
 
     # Convert to canonical representation
@@ -1119,8 +1130,9 @@ function _convert_to_doublestrand(singlestrand_graph; consume_input::Bool)
         error("Cannot create doublestrand graph for amino acid sequences (no reverse complement)")
     end
 
-    # Check if this is a reduced (non-full) graph
-    is_reduced = !hasfield(VertexDataType, :evidence)
+    # Check if this is a reduced (non-full) graph. `:compact` qualmer data holds
+    # full evidence behind a read-only `.evidence` view, so it takes this path.
+    is_reduced = !_type_has_evidence_map(VertexDataType)
 
     if is_reduced
         return _convert_to_doublestrand_reduced(singlestrand_graph)
@@ -1166,8 +1178,8 @@ function _convert_to_doublestrand(singlestrand_graph; consume_input::Bool)
         if !haskey(doublestrand_graph, rc_kmer)
             doublestrand_graph[rc_kmer] = if VertexDataType <: KmerVertexData
                 KmerVertexData(rc_kmer)
-            elseif VertexDataType <: QualmerVertexData
-                QualmerVertexData(rc_kmer)
+            elseif VertexDataType <: AnyQualmerVertexData
+                _new_qualmer_vertex(_qualmer_storage_of(first_vertex), rc_kmer)
             else
                 error("Unsupported vertex data type: $(VertexDataType)")
             end
@@ -1216,8 +1228,8 @@ function _convert_to_doublestrand(singlestrand_graph; consume_input::Bool)
         if !haskey(doublestrand_graph, rc_src, rc_dst)
             doublestrand_graph[rc_src, rc_dst] = if EdgeDataType <: KmerEdgeData
                 KmerEdgeData()
-            elseif EdgeDataType <: QualmerEdgeData
-                QualmerEdgeData()
+            elseif EdgeDataType <: AnyQualmerEdgeData
+                _new_qualmer_edge(_qualmer_storage_of(first_vertex))
             else
                 error("Unsupported edge data type: $(EdgeDataType)")
             end
@@ -1289,8 +1301,8 @@ function convert_to_canonical(singlestrand_graph)
         error("Cannot create doublestrand graph for amino acid sequences (no reverse complement)")
     end
 
-    # Check if this is a reduced (non-full) graph
-    is_reduced = !hasfield(VertexDataType, :evidence)
+    # Check if this is a reduced (non-full) graph (`:compact` is not reduced).
+    is_reduced = !_type_has_evidence_map(VertexDataType)
 
     if is_reduced
         return _convert_to_canonical_reduced(singlestrand_graph)
@@ -1339,8 +1351,9 @@ function convert_to_canonical(singlestrand_graph)
             # Create new vertex with canonical k-mer
             if VertexDataType <: KmerVertexData
                 canonical_graph[canon_kmer] = KmerVertexData(canon_kmer)
-            else  # QualmerVertexData
-                canonical_graph[canon_kmer] = QualmerVertexData(canon_kmer)
+            else  # QualmerVertexData or CompactQualmerVertexData
+                canonical_graph[canon_kmer] = _new_qualmer_vertex(
+                    _qualmer_storage_of(first_vertex), canon_kmer)
             end
         end
 
@@ -1396,7 +1409,8 @@ function convert_to_canonical(singlestrand_graph)
             if EdgeDataType == KmerEdgeData
                 canonical_graph[canon_src, canon_dst] = KmerEdgeData()
             else
-                canonical_graph[canon_src, canon_dst] = QualmerEdgeData()
+                canonical_graph[canon_src, canon_dst] = _new_qualmer_edge(
+                    _qualmer_storage_of(first_vertex))
             end
         end
 
@@ -1463,10 +1477,11 @@ function convert_to_singlestrand(doublestrand_graph)
     end
 
     VertexDataType = typeof(first_vertex)
+    qualmer_storage = _qualmer_storage_of(first_vertex)
     EdgeDataType = if VertexDataType <: KmerVertexData
         KmerEdgeData
     else
-        QualmerEdgeData
+        _qualmer_edge_type(qualmer_storage)
     end
 
     # Create new singlestrand graph
@@ -1489,7 +1504,8 @@ function convert_to_singlestrand(doublestrand_graph)
             if VertexDataType <: KmerVertexData
                 singlestrand_graph[canon_kmer] = KmerVertexData(canon_kmer)
             else
-                singlestrand_graph[canon_kmer] = QualmerVertexData(canon_kmer)
+                singlestrand_graph[canon_kmer] = _new_qualmer_vertex(
+                    qualmer_storage, canon_kmer)
             end
         end
 
@@ -1498,7 +1514,7 @@ function convert_to_singlestrand(doublestrand_graph)
             if VertexDataType <: KmerVertexData
                 singlestrand_graph[rc_kmer] = KmerVertexData(rc_kmer)
             else
-                singlestrand_graph[rc_kmer] = QualmerVertexData(rc_kmer)
+                singlestrand_graph[rc_kmer] = _new_qualmer_vertex(qualmer_storage, rc_kmer)
             end
         end
 
@@ -1548,7 +1564,8 @@ function convert_to_singlestrand(doublestrand_graph)
                             if EdgeDataType <: KmerEdgeData
                                 singlestrand_graph[canon_src, canon_dst] = KmerEdgeData()
                             else
-                                singlestrand_graph[canon_src, canon_dst] = QualmerEdgeData()
+                                singlestrand_graph[canon_src, canon_dst] = _new_qualmer_edge(
+                                    qualmer_storage)
                             end
                         end
                         add_evidence!(singlestrand_graph[canon_src, canon_dst],
@@ -1561,7 +1578,8 @@ function convert_to_singlestrand(doublestrand_graph)
                             if EdgeDataType <: KmerEdgeData
                                 singlestrand_graph[rc_dst, rc_src] = KmerEdgeData()
                             else
-                                singlestrand_graph[rc_dst, rc_src] = QualmerEdgeData()
+                                singlestrand_graph[rc_dst, rc_src] = _new_qualmer_edge(
+                                    qualmer_storage)
                             end
                         end
                         # Flip evidence to Forward since it's now on the RC sequence

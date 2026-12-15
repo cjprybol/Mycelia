@@ -3883,6 +3883,12 @@ end
 function _indel_graph_memory_bytes(
         raw_graph::MetaGraphsNext.MetaGraph,
 )::Int
+    # A :compact qualmer graph is charged what the same evidence would occupy
+    # under :full, not its own smaller size: the decode gate must admit the same
+    # passes under either profile (qualmer_memory_profile is not a method knob).
+    if Mycelia.Rhizomorph._is_compact_qualmer_graph(raw_graph)
+        return Mycelia.Rhizomorph._compact_full_equivalent_summarysize(raw_graph)
+    end
     # Measure the live graph rather than inferring it from vertex count. This
     # includes actual edge topology and evidence payloads, so a small branching
     # graph cannot masquerade as cheap merely because `nv` is small.
@@ -3937,6 +3943,18 @@ function _indel_graph_memory_lower_bound(raw_graph::MetaGraphsNext.MetaGraph)::I
         total += _evidence_container_storage_bytes!(seen, raw_graph[source, target])
     end
     return total
+end
+
+# :compact data is charged the containers and quality vectors the same evidence
+# occupies under :full (computed from counts), so the bound equals the :full one.
+function _evidence_container_storage_bytes!(
+        seen::Base.IdSet{Any},
+        data::Mycelia.Rhizomorph.CompactQualmerData,
+)::Int
+    data in seen && return 0
+    push!(seen, data)
+    containers, _ = Mycelia.Rhizomorph._compact_full_evidence_bytes(data)
+    return containers
 end
 
 function _evidence_container_storage_bytes!(seen::Base.IdSet{Any}, data)::Int

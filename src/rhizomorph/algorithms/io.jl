@@ -61,7 +61,7 @@ function write_gfa_next(graph::MetaGraphsNext.MetaGraph, outfile::AbstractString
             vertex_data = graph[label]
 
             # Calculate depth from evidence
-            depth = if hasfield(typeof(vertex_data), :evidence)
+            depth = if _type_has_evidence_map(typeof(vertex_data))
                 count_evidence(vertex_data)
             elseif hasfield(typeof(vertex_data), :coverage)
                 length(vertex_data.coverage)
@@ -288,7 +288,7 @@ function write_gfa_canonical(graph::MetaGraphsNext.MetaGraph, outfile::AbstractS
         vertex_index = Dict{eltype(labels), Int}()
         for (i, label) in enumerate(labels)
             vertex_data = graph[label]
-            depth = if hasfield(typeof(vertex_data), :evidence)
+            depth = if _type_has_evidence_map(typeof(vertex_data))
                 count_evidence(vertex_data)
             elseif hasfield(typeof(vertex_data), :coverage)
                 length(vertex_data.coverage)

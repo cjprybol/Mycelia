@@ -204,7 +204,7 @@ function _edge_support(graph, src, dst)
         return 0
     end
     edge_data = graph[src, dst]
-    if hasfield(typeof(edge_data), :evidence)
+    if Rhizomorph._type_has_evidence_map(typeof(edge_data))
         return Rhizomorph.count_evidence(edge_data)
     end
     # Reduced edge types (Lightweight/Ultralight/*Quality) drop the evidence dict
