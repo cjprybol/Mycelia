@@ -20,22 +20,29 @@ if !isdefined(Main, :test_throws_message)
 end
 
 """
-Reads from a random genome with substitutions, insertions and deletions, half
-reverse-complemented, with random per-base Phred qualities (Q2-Q41). Every
-`duplicate_every`-th read reuses the previous read's identifier, so the `:full`
-`Set` deduplication on shared observation IDs is exercised.
+Reads from a random genome (fixed by `genome_seed`) with substitutions,
+insertions and deletions, half reverse-complemented, with random per-base Phred
+qualities (Q2-Q41); read sampling and errors follow `seed`. Every
+`duplicate_every`-th read re-reads the previous read's region under the previous
+read's identifier, so k-mers shared by two records with one ID exercise the
+`:full` `Set` deduplication on observation IDs.
 """
-function compact_parity_reads(; seed::Int, genome_length::Int = 240,
-        read_length::Int = 60, coverage::Int = 8, error_rate::Float64 = 0.05,
-        duplicate_every::Int = 5, id_prefix::String = "read")
-    rng = StableRNGs.StableRNG(seed)
+function compact_parity_reads(; seed::Int, genome_seed::Int = 9,
+        genome_length::Int = 240, read_length::Int = 60, coverage::Int = 8,
+        error_rate::Float64 = 0.05, duplicate_every::Int = 5, id_prefix::String = "read")
     bases = ('A', 'C', 'G', 'T')
-    genome = String([rand(rng, bases) for _ in 1:genome_length])
+    genome_rng = StableRNGs.StableRNG(genome_seed)
+    genome = String([rand(genome_rng, bases) for _ in 1:genome_length])
+    rng = StableRNGs.StableRNG(seed)
     complement = Dict('A' => 'T', 'C' => 'G', 'G' => 'C', 'T' => 'A')
     n_reads = ceil(Int, coverage * genome_length / read_length)
     records = FASTX.FASTQ.Record[]
+    start = 1
     for read_index in 1:n_reads
-        start = rand(rng, 1:(genome_length - read_length + 1))
+        is_duplicate = read_index % duplicate_every == 0
+        if !is_duplicate
+            start = rand(rng, 1:(genome_length - read_length + 1))
+        end
         fragment = genome[start:(start + read_length - 1)]
         if rand(rng, Bool)
             fragment = String([complement[base] for base in reverse(fragment)])
@@ -56,7 +63,7 @@ function compact_parity_reads(; seed::Int, genome_length::Int = 240,
         end
         sequence = String(observed)
         quality = String([Char(33 + rand(rng, 2:41)) for _ in sequence])
-        name_index = read_index % duplicate_every == 0 ? read_index - 1 : read_index
+        name_index = is_duplicate ? read_index - 1 : read_index
         push!(records,
             FASTX.FASTQ.Record("$(id_prefix)_$(name_index)", sequence, quality))
     end

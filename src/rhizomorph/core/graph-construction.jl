@@ -1162,7 +1162,11 @@ function _convert_to_doublestrand(singlestrand_graph; consume_input::Bool)
     for kmer in MetaGraphsNext.labels(singlestrand_graph)
         doublestrand_graph[kmer] = take_evidence(singlestrand_graph[kmer])
     end
-    vertex_flips, vertex_offsets = consume_input ?
+    # `:compact` data: the forward copies above own their arrays (nothing is
+    # shared with the input), so each vertex's flipped entries are read from the
+    # input as they are added, in `:full` order, without materializing entries.
+    compact_vertices = VertexDataType <: CompactQualmerVertexData
+    vertex_flips, vertex_offsets = consume_input && !compact_vertices ?
                                    _flipped_evidence_by_item(
         MetaGraphsNext.labels(singlestrand_graph),
         kmer -> singlestrand_graph[kmer]) : (nothing, nothing)
@@ -1186,7 +1190,9 @@ function _convert_to_doublestrand(singlestrand_graph; consume_input::Bool)
         end
         rc_vertex_data = doublestrand_graph[rc_kmer]
 
-        if consume_input
+        if compact_vertices
+            _compact_add_flipped_evidence!(rc_vertex_data, vertex_data)
+        elseif consume_input
             for entry_index in vertex_offsets[kmer_index]:(vertex_offsets[kmer_index + 1] - 1)
                 dataset_id, obs_id, flipped = vertex_flips[entry_index]
                 add_evidence!(rc_vertex_data, dataset_id, obs_id, flipped)
@@ -1210,7 +1216,8 @@ function _convert_to_doublestrand(singlestrand_graph; consume_input::Bool)
             singlestrand_graph[src_kmer, dst_kmer]
         )
     end
-    edge_flips, edge_offsets = consume_input ?
+    compact_edges = EdgeDataType <: CompactQualmerEdgeData
+    edge_flips, edge_offsets = consume_input && !compact_edges ?
                                _flipped_evidence_by_item(
         MetaGraphsNext.edge_labels(singlestrand_graph),
         edge -> singlestrand_graph[edge...]) : (nothing, nothing)
@@ -1236,7 +1243,9 @@ function _convert_to_doublestrand(singlestrand_graph; consume_input::Bool)
         end
         rc_edge_data = doublestrand_graph[rc_src, rc_dst]
 
-        if consume_input
+        if compact_edges
+            _compact_add_flipped_evidence!(rc_edge_data, edge_data)
+        elseif consume_input
             for entry_index in edge_offsets[edge_index]:(edge_offsets[edge_index + 1] - 1)
                 dataset_id, obs_id, flipped = edge_flips[entry_index]
                 add_evidence!(rc_edge_data, dataset_id, obs_id, flipped)

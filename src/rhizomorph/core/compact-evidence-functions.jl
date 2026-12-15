@@ -277,6 +277,196 @@ function add_evidence!(
 end
 
 # ============================================================================
+# Strand-flipped copies (double-strand conversion)
+# ============================================================================
+#
+# `_convert_to_doublestrand` adds `flip_evidence_strand(entry)` of every entry of
+# a vertex (edge) to its reverse-complement vertex (edge), in `:full` iteration
+# order. For `:compact` data the same additions are made here directly on the
+# flat arrays: the table indices are reused, the strand is flipped and each
+# quality slice is copied reversed, with the deduplication of `add_evidence!`.
+
+@inline function _compact_slice_byte(
+        source::Vector{UInt8}, offset::Int, width::Int, j::Int, reversed::Bool)::UInt8
+    return @inbounds reversed ? source[offset + width + 1 - j] : source[offset + j]
+end
+
+function _compact_slice_equal(buffer::Vector{UInt8}, buffer_offset::Int,
+        source::Vector{UInt8}, source_offset::Int, width::Int, reversed::Bool)::Bool
+    @inbounds for j in 1:width
+        buffer[buffer_offset + j] ==
+        _compact_slice_byte(source, source_offset, width, j, reversed) || return false
+    end
+    return true
+end
+
+function _compact_append_slice!(buffer::Vector{UInt8}, source::Vector{UInt8},
+        source_offset::Int, width::Int, reversed::Bool)
+    start = length(buffer)
+    resize!(buffer, start + width)
+    @inbounds for j in 1:width
+        buffer[start + j] = _compact_slice_byte(source, source_offset, width, j, reversed)
+    end
+    return buffer
+end
+
+_compact_flip(strand::StrandOrientation) = strand == Forward ? Reverse : Forward
+
+function _compact_add_flipped!(
+        dest::CompactQualmerVertexData, source::CompactQualmerVertexData, i::Int)
+    source_entries = source.entries
+    width = div(length(source.quality), length(source_entries))
+    stored = source_entries[i]
+    strand = _compact_flip(stored.strand)
+    source_offset = (i - 1) * width
+    entries = dest.entries
+    quality = dest.quality
+    n = length(entries)
+    if n > 0
+        stored_width = div(length(quality), n)
+        stored_width == width || _compact_width_error("vertex", stored_width, width)
+    end
+    first_of_observation = true
+    @inbounds for j in 1:n
+        candidate = entries[j]
+        (candidate.observation == stored.observation &&
+         candidate.dataset == stored.dataset) || continue
+        first_of_observation = false
+        if candidate.position == stored.position && candidate.strand == strand &&
+           _compact_slice_equal(quality, (j - 1) * width, source.quality, source_offset,
+               width, true)
+            return dest
+        end
+    end
+    push!(entries,
+        CompactQualityEntry(stored.observation, stored.position, stored.dataset,
+            first_of_observation, strand))
+    _compact_append_slice!(quality, source.quality, source_offset, width, true)
+    if first_of_observation
+        dest.observation_count += UInt32(1)
+    end
+    return dest
+end
+
+function _compact_add_flipped!(
+        dest::CompactQualmerEdgeData, source::CompactQualmerEdgeData, i::Int)
+    source_entries = source.entries
+    width = div(length(source.quality), 2 * length(source_entries))
+    stored = source_entries[i]
+    strand = _compact_flip(stored.strand)
+    source_offset = (i - 1) * 2width
+    entries = dest.entries
+    quality = dest.quality
+    n = length(entries)
+    if n > 0
+        stored_width = div(length(quality), 2n)
+        stored_width == width || _compact_width_error("edge", stored_width, width)
+    end
+    first_of_observation = true
+    @inbounds for j in 1:n
+        candidate = entries[j]
+        (candidate.observation == stored.observation &&
+         candidate.dataset == stored.dataset) || continue
+        first_of_observation = false
+        offset = (j - 1) * 2width
+        if candidate.from_position == stored.from_position &&
+           candidate.to_position == stored.to_position && candidate.strand == strand &&
+           _compact_slice_equal(
+               quality, offset, source.quality, source_offset, width, true) &&
+           _compact_slice_equal(quality, offset + width, source.quality,
+               source_offset + width, width, true)
+            return dest
+        end
+    end
+    push!(entries,
+        CompactEdgeQualityEntry(stored.observation, stored.from_position,
+            stored.to_position, stored.dataset, first_of_observation, strand))
+    _compact_append_slice!(quality, source.quality, source_offset, width, true)
+    _compact_append_slice!(quality, source.quality, source_offset + width, width, true)
+    if first_of_observation
+        dest.observation_count += UInt32(1)
+    end
+    return dest
+end
+
+"""
+    _compact_full_order(x) -> Vector{Int}
+
+Indices of `x.entries` in the order the equivalent `:full` evidence iterates
+(dataset `Dict`, then observation `Dict`, then entry `Set`). Builds key-only
+`Dict` replays, and a `Set` only for an observation with more than one entry.
+"""
+function _compact_full_order(x::CompactQualmerData)::Vector{Int}
+    entries = x.entries
+    n = length(entries)
+    n <= 1 && return collect(1:n)
+    table = x.table
+    first_dataset = entries[1].dataset
+    dataset_order = if all(stored -> stored.dataset == first_dataset, entries)
+        UInt16[first_dataset]
+    else
+        UInt16[table.dataset_index[key] for key in keys(_compact_dataset_key_order(x))]
+    end
+    order = Int[]
+    sizehint!(order, n)
+    E = _compact_full_entry_type(x)
+    for dataset in dataset_order
+        observation_count = 0
+        only_observation = UInt32(0)
+        for stored in entries
+            (stored.dataset == dataset && stored.first_of_observation) || continue
+            observation_count += 1
+            only_observation = stored.observation
+        end
+        observation_order = observation_count == 1 ? UInt32[only_observation] :
+                            UInt32[table.observation_index[key]
+                                   for key in
+                                       keys(_compact_observation_key_order(x, dataset))]
+        for observation in observation_order
+            first_index = length(order) + 1
+            for i in 1:n
+                stored = entries[i]
+                (stored.dataset == dataset && stored.observation == observation) &&
+                    push!(order, i)
+            end
+            group = length(order) - first_index + 1
+            group <= 1 && continue
+            # Several entries for one observation: order them as the `Set`
+            # `:full` grew from them (in insertion order) iterates.
+            indices = order[first_index:end]
+            entry_set = Set{E}()
+            for i in indices
+                push!(entry_set, _compact_quality_entry(x, i))
+            end
+            position = first_index
+            for entry in entry_set
+                match = findfirst(i -> isequal(_compact_quality_entry(x, i), entry), indices)
+                order[position] = indices[match]
+                position += 1
+            end
+        end
+    end
+    return order
+end
+
+"""
+    _compact_add_flipped_evidence!(dest, source)
+
+Add the strand-flipped copy of every entry of `source` to `dest`, in `:full`
+iteration order: what `_convert_to_doublestrand` does for `:full` data with
+`add_evidence!(dest, dataset_id, observation_id, flip_evidence_strand(entry))`.
+"""
+function _compact_add_flipped_evidence!(
+        dest::CompactQualmerData, source::CompactQualmerData)
+    dest.table === source.table || throw(ArgumentError(
+        "flipped compact evidence must stay within one ObservationTable"))
+    for i in _compact_full_order(source)
+        _compact_add_flipped!(dest, source, i)
+    end
+    return dest
+end
+
+# ============================================================================
 # Container-rebuild marks and the :full replay
 # ============================================================================
 
