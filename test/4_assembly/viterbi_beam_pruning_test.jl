@@ -239,8 +239,13 @@ Test.@testset "Viterbi corrector beam pruning (td-63qy)" begin
                 scores, predecessors, width)
             Test.@test Set(keys(kept)) == expected_kept
             Test.@test Set(keys(kept_pred)) == expected_kept
+            Test.@test all(kept_pred[state] == predecessors[state]
+            for state in keys(kept_pred))
         end
         Test.@test isempty(Mycelia._beam_ranked_pairs(Dict{Symbol, Float64}()))
+        special = Dict(:a => NaN, :b => -Inf, :c => 0.0, :d => -0.0,
+            :e => -Inf, :f => NaN, :g => 1.0)
+        Test.@test isequal(Mycelia._beam_ranked_pairs(special), reference_rank(special))
     end
 
     Test.@testset "explicit beam_width override forces exact on the decoder entry" begin

@@ -1197,10 +1197,10 @@ end
 # Entries of `scores` ranked by score descending, ties broken by `hash(state)`
 # descending: the same order as
 # `sort!(collect(scores); by = kv -> (last(kv), hash(first(kv))), rev = true)`,
-# but each state is hashed once instead of inside the comparator. Decoder states
-# are plain structs, so `hash` takes the generic `objectid` path; calling it per
-# comparison repeated it O(log n) times per state and was the largest non-GC cost
-# in a profile of the indel decode (td-twmi, 2026-12-15).
+# but each state is hashed once instead of about 2 log n times inside the
+# comparator. For the pair-HMM cells (`_IndelFrontierCell`), whose default struct
+# hash takes the generic `objectid` path, that repeated hashing was the largest
+# non-GC cost in a profile of the indel decode (td-twmi, 2026-12-15).
 function _beam_ranked_pairs(scores::Dict{S, Float64})::Vector{Pair{S, Float64}} where {S}
     entries = collect(scores)
     rank_keys = Tuple{Float64, UInt}[(last(kv), hash(first(kv))) for kv in entries]
