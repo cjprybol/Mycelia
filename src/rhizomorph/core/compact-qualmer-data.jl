@@ -290,4 +290,11 @@ mutable struct CompactEvidenceView{D, E} <:
     const data::D
     materialized::Union{Nothing, Dict{String, Dict{String, Set{E}}}}
     materialized_entries::Int
+    # Inner constructor only: the default outer constructor leaves `E` unbound
+    # when `materialized === nothing` (flagged by Aqua's unbound-args check).
+    function CompactEvidenceView{D, E}(data::D,
+            materialized::Union{Nothing, Dict{String, Dict{String, Set{E}}}},
+            materialized_entries::Int) where {D, E}
+        return new{D, E}(data, materialized, materialized_entries)
+    end
 end
