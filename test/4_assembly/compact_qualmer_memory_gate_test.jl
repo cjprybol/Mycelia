@@ -404,12 +404,19 @@ Test.@testset "compact qualmer profile: :full-equivalent memory gate" begin
     end
 
     Test.@testset "a pruned copy sharing the table gets a 0 adjustment, not an error" begin
-        graph = Mycelia.Rhizomorph.build_qualmer_graph(memory_gate_reads(seed = 17), 11;
+        # Many reads (a large shared ID table); keep only the three vertices with
+        # the fewest observations, then copy again so the label tables shrink to
+        # the remaining vertices, as a cleaned copy's would.
+        graph = Mycelia.Rhizomorph.build_qualmer_graph(
+            memory_gate_reads(seed = 17, coverage = 100), 11;
             mode = :doublestrand, memory_profile = :compact)
+        labels = sort(collect(MetaGraphsNext.labels(graph));
+            by = label -> Mycelia.Rhizomorph.count_total_observations(graph[label]))
         pruned = Mycelia.Rhizomorph._copy_graph_topology(graph)
-        for label in collect(MetaGraphsNext.labels(pruned))[4:end]
+        for label in labels[4:end]
             MetaGraphsNext.rem_vertex!(pruned, MetaGraphsNext.code_for(pruned, label))
         end
+        pruned = Mycelia.Rhizomorph._copy_graph_topology(pruned)
         Test.@test length(collect(MetaGraphsNext.labels(pruned))) == 3
         Test.@test pruned[first(MetaGraphsNext.labels(pruned))].table ===
                    graph[first(MetaGraphsNext.labels(graph))].table
