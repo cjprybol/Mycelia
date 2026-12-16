@@ -9,7 +9,9 @@
 #     including duplicated read IDs, and never to fall below it;
 #   - the live-heap adjustment to be exactly the difference between that charge
 #     and the `:compact` graph's own size, computed only when a reading could
-#     admit, and the reading telemetry reports to be the one the decision used;
+#     admit, never negative (also on a pruned copy that shares the table), and
+#     added to the fresh live-heap reading telemetry reports for a `:compact`
+#     graph;
 #   - every gate decision to match `:full` when each profile is given the
 #     injected reading it would see under this model;
 #   - the same on stress graphs whose containers grow far past their initial
@@ -379,15 +381,46 @@ Test.@testset "compact qualmer profile: :full-equivalent memory gate" begin
         Test.@test Mycelia._indel_graph_memory_preflight_refuses(graph, limit;
             read_live_bytes = () -> limit, measure_live_adjustment = measure)
         Test.@test calls[] == 0
+        # The measured rule refuses on the unadjusted reading: refused without
+        # computing the adjustment (60 > 100 / 2; (2 - 1) * 1000 > 100 - 60).
+        Test.@test !Mycelia._indel_graph_variants_fit_memory(graph, 2, 100;
+            measure_graph_bytes = _ -> 1000, measure_graph_lower_bound = _ -> 1,
+            read_live_bytes = () -> 60, measure_live_adjustment = measure)
+        Test.@test calls[] == 0
         # An unadjusted reading that would prove a fit: the adjustment is computed
-        # once, and telemetry reports the adjusted reading the decision used.
+        # once.
         adjustment = Mycelia._indel_graph_live_adjustment(graph)
         Test.@test adjustment > 0
         huge_limit = 10^15
         Test.@test Mycelia._indel_graph_variants_fit_memory(graph, 2, huge_limit;
             read_live_bytes = () -> 1, measure_live_adjustment = measure)
         Test.@test calls[] == 1
+        # Telemetry takes a fresh live-heap reading and, for a :compact graph,
+        # adds a freshly computed adjustment.
         telemetry = Mycelia._indel_graph_memory_telemetry(graph, 2, huge_limit, "probe")
-        Test.@test telemetry["current_live_bytes"] == 1 + adjustment
+        Test.@test telemetry["current_live_bytes"] > adjustment
+        Test.@test telemetry["projected_peak_bytes"] ==
+                   telemetry["current_live_bytes"] + telemetry["measured_graph_bytes"]
+    end
+
+    Test.@testset "a pruned copy sharing the table gets a 0 adjustment, not an error" begin
+        graph = Mycelia.Rhizomorph.build_qualmer_graph(memory_gate_reads(seed = 17), 11;
+            mode = :doublestrand, memory_profile = :compact)
+        pruned = Mycelia.Rhizomorph._copy_graph_topology(graph)
+        for label in collect(MetaGraphsNext.labels(pruned))[4:end]
+            MetaGraphsNext.rem_vertex!(pruned, MetaGraphsNext.code_for(pruned, label))
+        end
+        Test.@test length(collect(MetaGraphsNext.labels(pruned))) == 3
+        Test.@test pruned[first(MetaGraphsNext.labels(pruned))].table ===
+                   graph[first(MetaGraphsNext.labels(graph))].table
+        # The shared table outweighs what the three remaining vertices would hold
+        # under :full, so the raw difference is negative ...
+        Test.@test Mycelia.Rhizomorph._compact_full_data_bytes(pruned) <
+                   Mycelia.Rhizomorph._compact_actual_data_bytes(pruned)
+        # ... and the adjustment is 0 rather than an error.
+        Test.@test Mycelia.Rhizomorph._compact_live_heap_adjustment(pruned) == 0
+        Test.@test Mycelia._indel_graph_live_adjustment(pruned) == 0
+        Test.@test Mycelia._indel_graph_variants_fit_memory(pruned, 2, 10^15;
+            read_live_bytes = () -> 1)
     end
 end

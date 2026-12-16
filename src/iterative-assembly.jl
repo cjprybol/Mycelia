@@ -4098,7 +4098,7 @@ function _indel_graph_variants_fit_memory(
     # Live-heap readings are raised by `_indel_graph_live_adjustment` (0 for a
     # :full graph), computed only when a reading could admit: the adjustment is
     # never negative, so an unadjusted reading that does not prove a fit, or that
-    # already exceeds the limit, decides the same way adjusted.
+    # the exact rule already refuses, decides the same way adjusted.
     adjust = _IndelLiveAdjustment(raw_graph, measure_live_adjustment)
     # Measuring the graph walks it and its evidence payloads with
     # `Base.summarysize`, which is slow on large graphs. When even `variants`
@@ -4118,7 +4118,8 @@ function _indel_graph_variants_fit_memory(
     # Otherwise measure the graph.
     graph_bytes = measure_graph_bytes(raw_graph)
     live_bytes = read_live_bytes()
-    live_bytes > memory_limit && return false
+    _indel_graph_bytes_fit(graph_bytes, variants, live_bytes, memory_limit) ||
+        return false
     return _indel_graph_bytes_fit(
         graph_bytes, variants, adjust(live_bytes), memory_limit)
 end
@@ -4178,36 +4179,11 @@ end
 _indel_adjusted_live_bytes(live_bytes::Int, adjustment::Int)::Int =
     live_bytes > typemax(Int) - adjustment ? typemax(Int) : live_bytes + adjustment
 
-# The adjusted live-heap reading a gate rule used for a `:compact` graph, kept
-# task-locally so telemetry reports the reading the decision used instead of
-# taking a new one.
-struct _IndelGateReading
-    graph_key::Any
-    live_bytes::Int
-end
-
-struct _IndelGateReadingKey end
-const _INDEL_GATE_READING_KEY = _IndelGateReadingKey()
-
-function _indel_record_gate_reading!(raw_graph::MetaGraphsNext.MetaGraph, live_bytes::Int)
-    Base.task_local_storage(_INDEL_GATE_READING_KEY,
-        _IndelGateReading(raw_graph.vertex_properties, live_bytes))
-    return nothing
-end
-
-function _indel_recorded_gate_reading(raw_graph::MetaGraphsNext.MetaGraph)
-    reading = get(Base.task_local_storage(), _INDEL_GATE_READING_KEY, nothing)
-    reading === nothing && return nothing
-    reading = reading::_IndelGateReading
-    reading.graph_key === raw_graph.vertex_properties || return nothing
-    return reading.live_bytes
-end
-
 """
     _IndelLiveAdjustment(raw_graph, measure)
 
 Applies `measure(raw_graph)` (computed once, on first use) to live-heap
-readings, and records each adjusted reading of a `:compact` graph for telemetry.
+readings.
 """
 mutable struct _IndelLiveAdjustment{G, F}
     const raw_graph::G
@@ -4227,23 +4203,18 @@ function (adjust::_IndelLiveAdjustment)(live_bytes::Int)::Int
             "live-heap adjustment must not be negative, got $adjustment"))
         adjust.adjustment = adjustment
     end
-    adjusted = _indel_adjusted_live_bytes(live_bytes, adjustment)
-    if Mycelia.Rhizomorph._is_compact_qualmer_graph(adjust.raw_graph)
-        _indel_record_gate_reading!(adjust.raw_graph, adjusted)
-    end
-    return adjusted
+    return _indel_adjusted_live_bytes(live_bytes, adjustment)
 end
 
-# The live-heap reading telemetry reports: for a `:compact` graph, the adjusted
-# reading the last gate decision on it used in this task (a fresh adjusted
-# reading if none did); for a `:full` graph, a fresh `Base.gc_live_bytes`.
+# The live-heap reading telemetry reports: a fresh `Base.gc_live_bytes` reading,
+# as always for a `:full` graph. For a `:compact` graph (opt-in; the telemetry is
+# diagnostic) a freshly computed live adjustment is added, so it is on the same
+# scale as the readings the fit rules use, but it is not the reading any
+# particular decision used.
 function _indel_telemetry_live_bytes(raw_graph::MetaGraphsNext.MetaGraph)::Int
-    Mycelia.Rhizomorph._is_compact_qualmer_graph(raw_graph) ||
-        return Int(Base.gc_live_bytes())
-    recorded = _indel_recorded_gate_reading(raw_graph)
-    recorded === nothing || return recorded
-    return _indel_adjusted_live_bytes(
-        Int(Base.gc_live_bytes()), _indel_graph_live_adjustment(raw_graph))
+    live_bytes = Int(Base.gc_live_bytes())
+    Mycelia.Rhizomorph._is_compact_qualmer_graph(raw_graph) || return live_bytes
+    return _indel_adjusted_live_bytes(live_bytes, _indel_graph_live_adjustment(raw_graph))
 end
 
 function _indel_graph_memory_telemetry(

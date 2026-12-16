@@ -1437,15 +1437,15 @@ the reading matches what it would be with the `:full` graph alive instead: the
 `:full`-equivalent data bytes minus the `:compact` data bytes (both beyond the
 shared topology, so no walk of the topology is needed).
 
-# Throws
-- `ErrorException` if the `:full`-equivalent bytes are below the actual compact
-  bytes, which would mean the byte model is wrong for this graph or this Julia.
+The difference can legitimately be negative: the compact side charges the whole
+shared `ObservationTable`, while the `:full`-equivalent side charges only the IDs
+the graph's remaining vertices and edges use. A heavily pruned or cleaned copy
+that shares the table (such as a cleaned decode graph) can therefore come out
+below its table. A negative difference is returned as 0, meaning "no
+adjustment": the reading is then lower than `:full`'s would be, which is
+acceptable for an opt-in profile whose gate decisions are not guaranteed to
+match `:full` anyway.
 """
 function _compact_live_heap_adjustment(graph::MetaGraphsNext.MetaGraph)::Int
-    full_bytes = _compact_full_data_bytes(graph)
-    compact_bytes = _compact_actual_data_bytes(graph)
-    full_bytes >= compact_bytes || throw(ErrorException(
-        "compact qualmer graph: :full-equivalent data bytes ($full_bytes) are below " *
-        "the compact data bytes ($compact_bytes); the byte model does not hold here"))
-    return full_bytes - compact_bytes
+    return max(0, _compact_full_data_bytes(graph) - _compact_actual_data_bytes(graph))
 end
