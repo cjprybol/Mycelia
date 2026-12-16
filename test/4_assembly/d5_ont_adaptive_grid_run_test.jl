@@ -170,6 +170,20 @@ Test.@testset "D5 corrector memory budget (td-yddpr.5)" begin
         end
     end
 
+    Test.@testset "assembler kwargs pin the :full qualmer profile" begin
+        b = (; bytes = 123_456_789, source = "env")
+        for cell in (iterative_cell, none_cell)
+            kwargs = assembler_kwargs(cell, 21, "assembler", b)
+            Test.@test kwargs.qualmer_memory_profile === :full
+            Test.@test kwargs.corrector === cell.corrector
+        end
+        iterative_kwargs = assembler_kwargs(iterative_cell, 21, "assembler", b)
+        Test.@test iterative_kwargs.corrector_memory_limit == 123_456_789
+        Test.@test iterative_kwargs.reassembly_k_policy === :fixed
+        Test.@test !haskey(assembler_kwargs(none_cell, 21, "assembler", b),
+            :corrector_memory_limit)
+    end
+
     Test.@testset "error rows of :iterative cells keep the budget" begin
         mktempdir() do root
             b = (; bytes = 123_456_789, source = "env")

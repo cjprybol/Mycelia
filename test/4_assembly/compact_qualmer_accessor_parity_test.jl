@@ -676,4 +676,32 @@ Test.@testset "compact qualmer profile: accessor parity with :full" begin
         @info "JLD2 reload: distinct ObservationTables" length(tables)
         Test.@test length(tables) == 1
     end
+
+    Test.@testset "a failed build releases the index; later additions still match :full" begin
+        reads = compact_parity_reads(seed = 95, coverage = 20)
+        graphs = Dict(profile => Mycelia.Rhizomorph.build_qualmer_graph(reads[1:30], 11;
+                          mode = :singlestrand, memory_profile = profile)
+        for profile in (:full, :compact))
+        # A FASTA record has no qualities: the addition fails part-way through.
+        broken = FASTX.Record[reads[31:40]...,
+            FASTX.FASTA.Record("fasta_read", "ACGTACGTACGTACGTACGT"), reads[41:50]...]
+        for profile in (:full, :compact)
+            failed = try
+                Mycelia.Rhizomorph.add_observations_to_graph!(graphs[profile], broken, 11;
+                    dataset_id = "dataset_01")
+                false
+            catch
+                true
+            end
+            Test.@test failed
+        end
+        table = graphs[:compact][first(MetaGraphsNext.labels(graphs[:compact]))].table
+        Test.@test table.build_index === nothing
+        for profile in (:full, :compact)
+            Mycelia.Rhizomorph.add_observations_to_graph!(graphs[profile], reads[51:end], 11;
+                dataset_id = "dataset_01")
+        end
+        Test.@test table.build_index === nothing
+        Test.@test check_profile_parity(graphs[:full], graphs[:compact]) > 0
+    end
 end

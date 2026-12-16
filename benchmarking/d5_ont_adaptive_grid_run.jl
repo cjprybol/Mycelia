@@ -496,6 +496,27 @@ function budget_row_fields(cell, budget)
         corrector_memory_limit_source = budget.source)
 end
 
+"""
+    assembler_kwargs(cell, k, asm_dir, memory_budget) -> NamedTuple
+
+Keyword arguments `assemble_cell` passes to `assemble_genome` for `cell` at `k`.
+`qualmer_memory_profile` is pinned to `:full`, the default: `:compact` is opt-in
+and can decide decodes differently near the corrector's memory-gate threshold,
+so D5 never uses it.
+"""
+function assembler_kwargs(cell, k::Int, asm_dir, memory_budget)
+    rs = D5OntAdaptiveGridDriver.read_set_of(cell)
+    kwargs = (; k, corrector = cell.corrector,
+        strategy = D5OntAdaptiveGridDriver.D5_STRATEGY,
+        sequencing_tech = D5OntAdaptiveGridDriver.sequencing_tech_for(rs), verbose = false,
+        qualmer_memory_profile = :full)
+    if cell.corrector === :iterative
+        kwargs = merge(kwargs, (; reassembly_k_policy = :fixed, output_dir = asm_dir,
+            corrector_memory_limit = memory_budget.bytes))
+    end
+    return kwargs
+end
+
 """Assemble at `k`, score with QUAST, and classify censoring. Returns a row."""
 function assemble_cell(cell, k::Int, records, ref, cell_dir, context; phase::Symbol,
         memory_budget, row_kwargs...)
@@ -510,14 +531,8 @@ function assemble_cell(cell, k::Int, records, ref, cell_dir, context; phase::Sym
               "$(D5OntAdaptiveGridDriver.cell_id(cell)); needs_corrector_budget and " *
               "the cells this task runs disagree")
     asm_dir = joinpath(cell_dir, "assembler")
-    kwargs = (; k, corrector = cell.corrector,
-        strategy = D5OntAdaptiveGridDriver.D5_STRATEGY,
-        sequencing_tech = D5OntAdaptiveGridDriver.sequencing_tech_for(rs), verbose = false)
-    if iterative
-        mkpath(asm_dir)
-        kwargs = merge(kwargs, (; reassembly_k_policy = :fixed, output_dir = asm_dir,
-            corrector_memory_limit = memory_budget.bytes))
-    end
+    iterative && mkpath(asm_dir)
+    kwargs = assembler_kwargs(cell, k, asm_dir, memory_budget)
     GC.gc()
     measured = D5OntAdaptiveGridDriver.timed_with_peak_rss(
         () -> Mycelia.Rhizomorph.assemble_genome(records; kwargs...))

@@ -333,30 +333,61 @@ function _compact_same_entry(x::CompactQualmerData, i::Int, candidate,
     return true
 end
 
-_compact_object_key(x::CompactQualmerData)::UInt = UInt(pointer_from_objref(x))
+# Objects with fewer entries than this are scanned, never indexed: a scan of
+# that many isbits entries costs about as much as a hash lookup, and keeping
+# small objects (most vertices) out of the index keeps it small.
+const _COMPACT_INDEX_MIN_ENTRIES = 32
 
-function _compact_index_entry!(index::_CompactBuildIndex, x::CompactQualmerData, i::Int)
+# Whether `x` is large enough to be looked up through `index`.
+function _compact_use_index(index, x::CompactQualmerData)::Bool
+    return index !== nothing && length(x.entries) >= _COMPACT_INDEX_MIN_ENTRIES
+end
+
+# The index's integer id for `x`. The `IdDict` holds `x` itself, so `x` stays
+# alive while indexed and no other object can ever be mistaken for it.
+function _compact_index_id!(index::_CompactBuildIndex, x::CompactQualmerData)::Int
+    id = get(index.ids, x, 0)
+    if id == 0
+        push!(index.indexed, 0)
+        id = length(index.indexed)
+        index.ids[x] = id
+    end
+    return id
+end
+
+function _compact_index_entry!(
+        index::_CompactBuildIndex, x::CompactQualmerData, id::Int, i::Int)
     stored = x.entries[i]
-    object = _compact_object_key(x)
     observation = _compact_observation_key(stored)
-    push!(index.observations, (object, observation))
+    push!(index.observations, (id, observation))
+    push!(index.datasets, (id, stored.dataset))
     hash = _compact_entry_hash(stored.strand, _compact_stored_source(x, i),
         _compact_halves(x), Int(x.quality_width))
-    get!(index.entries, (object, observation, _compact_position_key(stored), hash), Int32(i))
+    get!(index.entries, (id, observation, _compact_position_key(stored), hash), Int32(i))
     return nothing
 end
 
-# Index the entries `x` held before this index first saw it.
-function _compact_index_catch_up!(index::_CompactBuildIndex, x::CompactQualmerData)
-    object = _compact_object_key(x)
-    done = get(index.indexed, object, 0)
+# Index the entries of `x` not yet indexed (all of them on first touch), and
+# return its id.
+function _compact_index_catch_up!(index::_CompactBuildIndex, x::CompactQualmerData)::Int
+    id = _compact_index_id!(index, x)
+    done = index.indexed[id]
     n = length(x.entries)
-    done == n && return nothing
     for i in (done + 1):n
-        _compact_index_entry!(index, x, i)
+        _compact_index_entry!(index, x, id, i)
     end
-    index.indexed[object] = n
-    return nothing
+    index.indexed[id] = n
+    return id
+end
+
+# Whether `x` already holds an entry of `dataset`.
+function _compact_has_dataset(x::CompactQualmerData, dataset::UInt16)::Bool
+    index = x.table.build_index
+    if _compact_use_index(index, x)
+        id = _compact_index_catch_up!(index, x)
+        return (id, dataset) in index.datasets
+    end
+    return any(stored -> stored.dataset == dataset, x.entries)
 end
 
 # Linear scan: (first entry of its observation?, duplicate of a stored entry?).
@@ -377,14 +408,13 @@ end
 function _compact_find(x::CompactQualmerData, candidate, source::_QualitySource,
         width::Int)::Tuple{Bool, Bool}
     index = x.table.build_index
-    index === nothing && return _compact_scan(x, candidate, source, width)
-    _compact_index_catch_up!(index, x)
-    object = _compact_object_key(x)
+    _compact_use_index(index, x) || return _compact_scan(x, candidate, source, width)
+    id = _compact_index_catch_up!(index, x)
     observation = _compact_observation_key(candidate)
-    (object, observation) in index.observations || return (true, false)
+    (id, observation) in index.observations || return (true, false)
     hash = _compact_entry_hash(candidate.strand, source, _compact_halves(x), width)
     i = get(index.entries,
-        (object, observation, _compact_position_key(candidate), hash), Int32(0))
+        (id, observation, _compact_position_key(candidate), hash), Int32(0))
     i == 0 && return (false, false)
     _compact_same_entry(x, Int(i), candidate, source, width) && return (false, true)
     # A hash collision between different entries: fall back to the scan.
@@ -405,8 +435,7 @@ function _compact_insert!(x::CompactQualmerData, candidate, source::_QualitySour
     if first && observation_alias !== nothing
         _compact_charge_alias!(x.table, observation_alias)
     end
-    if dataset_alias !== nothing &&
-       !any(stored -> stored.dataset == candidate.dataset, x.entries)
+    if dataset_alias !== nothing && !_compact_has_dataset(x, candidate.dataset)
         _compact_charge_alias!(x.table, dataset_alias)
     end
     entries = x.entries
@@ -423,11 +452,8 @@ function _compact_insert!(x::CompactQualmerData, candidate, source::_QualitySour
     if first
         x.observation_count = Base.checked_add(x.observation_count, UInt32(1))
     end
-    index = x.table.build_index
-    if index !== nothing
-        _compact_index_entry!(index, x, length(entries))
-        index.indexed[_compact_object_key(x)] = length(entries)
-    end
+    # An indexed object picks up this entry at its next lookup
+    # (`_compact_index_catch_up!`).
     return x
 end
 
@@ -1409,8 +1435,17 @@ end
 Bytes to add to a live-heap reading taken while the `:compact` `graph` is alive so
 the reading matches what it would be with the `:full` graph alive instead: the
 `:full`-equivalent data bytes minus the `:compact` data bytes (both beyond the
-shared topology, so no walk of the topology is needed). Never negative.
+shared topology, so no walk of the topology is needed).
+
+# Throws
+- `ErrorException` if the `:full`-equivalent bytes are below the actual compact
+  bytes, which would mean the byte model is wrong for this graph or this Julia.
 """
 function _compact_live_heap_adjustment(graph::MetaGraphsNext.MetaGraph)::Int
-    return max(0, _compact_full_data_bytes(graph) - _compact_actual_data_bytes(graph))
+    full_bytes = _compact_full_data_bytes(graph)
+    compact_bytes = _compact_actual_data_bytes(graph)
+    full_bytes >= compact_bytes || throw(ErrorException(
+        "compact qualmer graph: :full-equivalent data bytes ($full_bytes) are below " *
+        "the compact data bytes ($compact_bytes); the byte model does not hold here"))
+    return full_bytes - compact_bytes
 end

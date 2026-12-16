@@ -38,7 +38,16 @@ Preserves per-base quality scores for quality-aware assembly algorithms.
   evidence in nested `Dict`s; `:compact` keeps the same evidence in flat,
   append-only arrays (`CompactQualmerVertexData`) with the same accessor results
   and iteration order; `:lightweight_quality` / `:ultralight_quality` keep
-  aggregates only. Unlike `:full`, `:compact` throws `ArgumentError` for
+  aggregates only. `:compact` is opt-in: graph contents, accessor results and
+  corrector output match `:full` whenever the memory gate is not near a decision
+  threshold. Near a threshold, decode decisions can differ, because the gate's
+  inputs cannot be made identical: `:full` measures its graph with
+  `Base.summarysize` while collection runs (which varies between calls), the
+  previous pass's graph is still alive and not adjusted, and `Base.gc_live_bytes`
+  includes allocator overhead and uncollected garbage that differ by profile.
+  `:compact` is therefore opt-in and not a drop-in for pre-registered or benchmark
+  runs.
+  Unlike `:full`, `:compact` throws `ArgumentError` for
   `merge_strands!` / `merge_strand_evidence!`, a third double-strand conversion
   of the same data, quality vectors of different lengths on one vertex or edge,
   and positions outside `Int32`; graph builders never produce the last two.
@@ -145,7 +154,8 @@ function build_qualmer_graph(
     end
 
     # :full and :compact hold the same per-observation evidence; :compact keeps it
-    # in flat arrays (`CompactQualmerVertexData`) and gives the same output.
+    # in flat arrays (`CompactQualmerVertexData`). It is opt-in: corrector decode
+    # decisions can differ from :full near a memory-gate threshold.
 
     if mode == :singlestrand
         return build_qualmer_graph_singlestrand(

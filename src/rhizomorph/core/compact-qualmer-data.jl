@@ -12,8 +12,16 @@ They are an implementation of `:full`, not a reduced profile: every observation,
 dataset, position, strand and quality byte is kept, entries are deduplicated
 exactly as the `:full` `Set` deduplicates them, and `getproperty(x, :evidence)`
 returns a read-only view that iterates in the order the `:full` containers would
-(see `CompactEvidenceView`). Assembly and correction output is therefore the same
-as under `:full`.
+(see `CompactEvidenceView`).
+
+The profile is opt-in. Graph contents, accessor results and corrector output
+match :full whenever the memory gate is not near a decision threshold. Near a
+threshold, decode decisions can differ, because the gate's inputs cannot be made
+identical: :full measures its graph with Base.summarysize while collection runs
+(which varies between calls), the previous pass's graph is still alive and not
+adjusted, and Base.gc_live_bytes includes allocator overhead and uncollected
+garbage that differ by profile. :compact is therefore opt-in and not a drop-in
+for pre-registered or benchmark runs.
 
 # Layout invariants
 1. Entries are isbits (`CompactQualityEntry`, `CompactEdgeQualityEntry`).
@@ -50,24 +58,31 @@ as under `:full`.
 
 Transient lookup index for building `:compact` data in O(1) amortized time per
 insertion. It exists only while a graph builder or conversion holds it on the
-table (`_compact_begin_index!` / `_compact_end_index!`); it is not part of the
-graph and is never charged as graph memory. Without it `add_evidence!` scans the
-object's entries, which is correct but linear in the object's size.
+table (`_compact_begin_index!` / `_compact_end_index!`, released in a `finally`);
+it is not part of the graph and is never charged as graph memory. Only objects
+with at least `_COMPACT_INDEX_MIN_ENTRIES` entries are indexed; smaller ones,
+and every object while no index exists, are scanned, which is correct but
+linear in the object's size.
 
-- `observations`: (object, dataset/observation key) pairs that have an entry.
-- `entries`: (object, dataset/observation key, position key, strand/quality hash)
-  of each stored entry, mapped to its index; a hit is confirmed byte for byte.
-- `indexed`: entries already indexed per object; objects that held entries
-  before the index existed are indexed on first touch.
+- `ids`: indexed objects, keyed by the object itself (so it stays alive and its
+  identity cannot be reused), mapped to a small integer id
+- `indexed`: entries already indexed, per id; entries added since are indexed at
+  the object's next lookup
+- `observations`: (id, dataset/observation key) pairs that have an entry
+- `datasets`: (id, dataset) pairs that have an entry
+- `entries`: (id, dataset/observation key, position key, strand/quality hash) of
+  each stored entry, mapped to its index; a hit is confirmed byte for byte
 """
 mutable struct _CompactBuildIndex
-    const observations::Set{Tuple{UInt, UInt64}}
-    const entries::Dict{Tuple{UInt, UInt64, UInt64, UInt64}, Int32}
-    const indexed::Dict{UInt, Int}
+    const ids::IdDict{Any, Int}
+    const indexed::Vector{Int}
+    const observations::Set{Tuple{Int, UInt64}}
+    const datasets::Set{Tuple{Int, UInt16}}
+    const entries::Dict{Tuple{Int, UInt64, UInt64, UInt64}, Int32}
 
     function _CompactBuildIndex()
-        new(Set{Tuple{UInt, UInt64}}(), Dict{Tuple{UInt, UInt64, UInt64, UInt64}, Int32}(),
-            Dict{UInt, Int}())
+        new(IdDict{Any, Int}(), Int[], Set{Tuple{Int, UInt64}}(),
+            Set{Tuple{Int, UInt16}}(), Dict{Tuple{Int, UInt64, UInt64, UInt64}, Int32}())
     end
 end
 

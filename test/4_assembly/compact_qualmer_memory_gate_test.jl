@@ -1,19 +1,26 @@
-# The indel-decode memory gate must decide the same way under
-# `qualmer_memory_profile = :compact` as under `:full`, so a `:compact` graph is
-# charged the bytes the same evidence occupies under `:full`, computed from
-# counts, never its own smaller size. These tests require:
+# Gate inputs for `qualmer_memory_profile = :compact` (opt-in), verified under
+# the `Base.summarysize` model with collection off and with injected live-heap
+# readings. A `:compact` graph is charged the bytes the same evidence occupies
+# under `:full`, computed from counts, never its own smaller size, and its
+# live-heap readings are raised by the difference. These tests require:
 #   - `_indel_graph_memory_lower_bound` to be EQUAL under both profiles;
 #   - `_indel_graph_memory_bytes(compact)` to EQUAL `Base.summarysize` of the
-#     `:full` graph when no collection runs during the walks (unique read IDs,
-#     Julia 1.10), never to fall below it, and to exceed it with duplicated read
-#     IDs by at most the duplicated ID strings' bytes;
-#   - the live-heap reading for a `:compact` graph to be raised by exactly the
-#     difference between that charge and the `:compact` graph's own size, so
-#     every gate decision matches `:full` when each profile reads its own heap;
+#     `:full` graph when no collection runs during the walks (Julia 1.10),
+#     including duplicated read IDs, and never to fall below it;
+#   - the live-heap adjustment to be exactly the difference between that charge
+#     and the `:compact` graph's own size, computed only when a reading could
+#     admit, and the reading telemetry reports to be the one the decision used;
+#   - every gate decision to match `:full` when each profile is given the
+#     injected reading it would see under this model;
 #   - the same on stress graphs whose containers grow far past their initial
-#     16 slots (a hub k-mer seen by every read, many entries per read), where
-#     Julia's probe-length rehash makes slot counts depend on key hashes, after
-#     every conversion, and on a two-dataset graph.
+#     16 slots, after every conversion, and on a two-dataset graph.
+#
+# These are model-level equalities. In a real run the two profiles' gate inputs
+# still differ (`Base.summarysize` of the `:full` graph varies while collection
+# runs, the previous pass's graph is not adjusted, and `Base.gc_live_bytes`
+# includes allocator overhead and garbage that differ by profile), so decisions
+# near a threshold can differ; `:compact` is not a drop-in for pre-registered
+# or benchmark runs.
 #
 # Run directly:
 #   julia --project=. test/4_assembly/compact_qualmer_memory_gate_test.jl
@@ -353,5 +360,34 @@ Test.@testset "compact qualmer profile: :full-equivalent memory gate" begin
             end
             Test.@test compact_bytes + adjustment == charge
         end
+    end
+
+    Test.@testset "the adjustment is computed only when a reading could admit" begin
+        graph = Mycelia.Rhizomorph.build_qualmer_graph(memory_gate_reads(seed = 13), 11;
+            mode = :doublestrand, memory_profile = :compact)
+        calls = Ref(0)
+        measure = function (g)
+            calls[] += 1
+            return Mycelia._indel_graph_live_adjustment(g)
+        end
+        lower_bound = Mycelia._indel_graph_memory_lower_bound(graph)
+        # An unadjusted reading that cannot prove a fit, then a lower bound that
+        # proves the overflow: refused without computing the adjustment.
+        limit = 2 * lower_bound - 1
+        Test.@test !Mycelia._indel_graph_variants_fit_memory(graph, 2, limit;
+            read_live_bytes = () -> limit, measure_live_adjustment = measure)
+        Test.@test Mycelia._indel_graph_memory_preflight_refuses(graph, limit;
+            read_live_bytes = () -> limit, measure_live_adjustment = measure)
+        Test.@test calls[] == 0
+        # An unadjusted reading that would prove a fit: the adjustment is computed
+        # once, and telemetry reports the adjusted reading the decision used.
+        adjustment = Mycelia._indel_graph_live_adjustment(graph)
+        Test.@test adjustment > 0
+        huge_limit = 10^15
+        Test.@test Mycelia._indel_graph_variants_fit_memory(graph, 2, huge_limit;
+            read_live_bytes = () -> 1, measure_live_adjustment = measure)
+        Test.@test calls[] == 1
+        telemetry = Mycelia._indel_graph_memory_telemetry(graph, 2, huge_limit, "probe")
+        Test.@test telemetry["current_live_bytes"] == 1 + adjustment
     end
 end
