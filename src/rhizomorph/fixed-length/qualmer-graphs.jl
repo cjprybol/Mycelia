@@ -34,6 +34,24 @@ Preserves per-base quality scores for quality-aware assembly algorithms.
 - `mode::Symbol=:singlestrand`: Graph mode (:singlestrand, :doublestrand, or :canonical)
 - `type_hint::Union{Nothing,Symbol}=nothing`: Optional alphabet hint (:DNA, :RNA, :AA)
 - `ambiguous_action::Symbol=:dna`: Resolution for ambiguous alphabets (:dna, :rna, :aa, :error)
+- `memory_profile::Symbol=:full`: evidence storage. `:full` keeps per-observation
+  evidence in nested `Dict`s; `:compact` keeps the same evidence in flat,
+  append-only arrays (`CompactQualmerVertexData`) with the same accessor results
+  and iteration order; `:lightweight_quality` / `:ultralight_quality` keep
+  aggregates only. `:compact` is opt-in: graph contents, accessor results and
+  corrector output match `:full` whenever the memory gate is not near a decision
+  threshold. Near a threshold, decode decisions can differ, because the gate's
+  inputs cannot be made identical: `:full` measures its graph with
+  `Base.summarysize` while collection runs (which varies between calls), the
+  previous pass's graph is still alive and not adjusted, and `Base.gc_live_bytes`
+  includes allocator overhead and uncollected garbage that differ by profile.
+  `:compact` is therefore opt-in and not a drop-in for pre-registered or benchmark
+  runs.
+  Unlike `:full`, `:compact` throws `ArgumentError` for
+  `merge_strands!` / `merge_strand_evidence!`, a third double-strand conversion
+  of the same data, quality vectors of different lengths on one vertex or edge,
+  and positions outside `Int32`; graph builders never produce the last two.
+- `min_count::Int=1`: coverage prefilter floor (1 = no-op)
 
 # Returns
 - `MetaGraphsNext.MetaGraph`: Quality-aware k-mer de Bruijn graph with Phred scores
@@ -131,9 +149,13 @@ function build_qualmer_graph(
         else
             error("Invalid mode: $mode. Must be :singlestrand, :doublestrand, or :canonical")
         end
-    elseif memory_profile != :full
-        error("Invalid memory_profile for qualmer graph: :$memory_profile. Use :full, :ultralight_quality, or :lightweight_quality")
+    elseif !(memory_profile in (:full, :compact))
+        error("Invalid memory_profile for qualmer graph: :$memory_profile. Use :full, :compact, :ultralight_quality, or :lightweight_quality")
     end
+
+    # :full and :compact hold the same per-observation evidence; :compact keeps it
+    # in flat arrays (`CompactQualmerVertexData`). It is opt-in: corrector decode
+    # decisions can differ from :full near a memory-gate threshold.
 
     if mode == :singlestrand
         return build_qualmer_graph_singlestrand(
@@ -142,7 +164,8 @@ function build_qualmer_graph(
             dataset_id = dataset_id,
             type_hint = type_hint,
             ambiguous_action = ambiguous_action,
-            min_count = min_count
+            min_count = min_count,
+            memory_profile = memory_profile
         )
     elseif mode == :doublestrand
         return build_qualmer_graph_doublestrand(
@@ -151,7 +174,8 @@ function build_qualmer_graph(
             dataset_id = dataset_id,
             type_hint = type_hint,
             ambiguous_action = ambiguous_action,
-            min_count = min_count
+            min_count = min_count,
+            memory_profile = memory_profile
         )
     elseif mode == :canonical
         return build_qualmer_graph_canonical(
@@ -160,7 +184,8 @@ function build_qualmer_graph(
             dataset_id = dataset_id,
             type_hint = type_hint,
             ambiguous_action = ambiguous_action,
-            min_count = min_count
+            min_count = min_count,
+            memory_profile = memory_profile
         )
     else
         error("Invalid mode: $mode. Must be :singlestrand, :doublestrand, or :canonical")

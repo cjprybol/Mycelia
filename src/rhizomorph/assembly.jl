@@ -333,7 +333,7 @@ end
 const _VALID_MEMORY_PROFILES = (
     :full, :lightweight, :ultralight, :lightweight_quality, :ultralight_quality)
 const _VALID_QUALMER_MEMORY_PROFILES = (
-    :full, :lightweight_quality, :ultralight_quality)
+    :full, :compact, :lightweight_quality, :ultralight_quality)
 const _VALID_CORRECTORS = (:none, :iterative)
 const _VALID_STRATEGIES = (:scalable, :exhaustive)
 const _VALID_LAYOUTS = (:native, :olc)
@@ -372,7 +372,7 @@ struct AssemblyConfig
     compact_unitigs::Bool                   # Populate simplified_graph via linear-chain compaction
     memory_profile::Symbol                  # build_kmer_graph evidence footprint (:full|:lightweight|:ultralight|...)
     qualmer_prefilter_min_count::Int        # Opt-in qualmer-graph coverage prefilter floor (1 = no-op on every path); DISTINCT from min_coverage (td-ck03)
-    qualmer_memory_profile::Symbol          # Opt-in qualmer-graph quality storage: :full = per-observation (byte-identical default); :ultralight_quality = O(distinct) exact-mean (memory-bound profile); :lightweight_quality = exact-mean but keeps a per-occurrence obs-id Set (O(occurrences), ~2x only) for multi-sample tracking (td-n8ax)
+    qualmer_memory_profile::Symbol          # Opt-in qualmer-graph quality storage: :full = per-observation (byte-identical default); :compact = OPT-IN, the same per-observation evidence in flat append-only arrays with fewer heap objects; graph contents, accessors and corrector output match :full whenever the memory gate is not near a decision threshold, but near one decode decisions can differ (the :full gate walk varies under collection, the previous pass's graph is unadjusted, gc_live_bytes overhead differs by profile), so it is not a drop-in for pre-registered or benchmark runs; unlike :full it rejects merge_strands!, a third double-strand conversion of the same data, mixed-length quality vectors and non-Int32 positions; :ultralight_quality = O(distinct) exact-mean (memory-bound profile); :lightweight_quality = exact-mean but keeps a per-occurrence obs-id Set (O(occurrences), ~2x only) for multi-sample tracking (td-n8ax)
 
     # Optional read-correction front-end (opt-in; default :none preserves today's
     # single-k-from-uncorrected-reads behavior byte-for-byte).
@@ -675,7 +675,7 @@ struct AssemblyConfig
                   "qualmer_prefilter_min_count=$(effective_qualmer_prefilter_min_count)")
         end
         if !(effective_qualmer_memory_profile in _VALID_QUALMER_MEMORY_PROFILES)
-            error("qualmer_memory_profile must be :full, :lightweight_quality, or :ultralight_quality, " *
+            error("qualmer_memory_profile must be :full, :compact, :lightweight_quality, or :ultralight_quality, " *
                   "got qualmer_memory_profile=:$(effective_qualmer_memory_profile)")
         end
         if !(traversal_weighting in _VALID_TRAVERSAL_WEIGHTINGS)

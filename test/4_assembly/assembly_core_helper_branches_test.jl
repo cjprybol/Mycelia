@@ -190,7 +190,7 @@ Test.@testset "Assembly Core Helper Branch Coverage" begin
 
         assembly_core_test_error_contains(
             () -> Mycelia.Rhizomorph.build_qualmer_graph(
-                records, 3; memory_profile = :compact),
+                records, 3; memory_profile = :not_a_profile),
             "Invalid memory_profile"
         )
         assembly_core_test_error_contains(

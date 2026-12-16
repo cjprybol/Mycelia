@@ -135,6 +135,10 @@ const MODE_FLAG_COVERAGE = Dict{Tuple{Symbol, Any}, Tuple{String, String}}(
         :ultralight_quality) => (
         "test/4_assembly/rhizomorph_qualmer_aggregate_quality_test.jl",
         "qualmer_memory_profile = :ultralight_quality"),
+    (:qualmer_memory_profile,
+        :compact) => (
+        "test/4_assembly/compact_qualmer_corrector_parity_test.jl",
+        "qualmer_memory_profile = :compact"),
     # corrector / strategy / layout / traversal_weighting
     (:corrector,
         :none) => (

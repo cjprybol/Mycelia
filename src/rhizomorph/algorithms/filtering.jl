@@ -101,7 +101,7 @@ function filter_top_coverage(graph::MetaGraphsNext.MetaGraph;
     coverages = Float64[]
     for label in labels_vec
         vertex_data = graph[label]
-        depth = if hasfield(typeof(vertex_data), :evidence)
+        depth = if _type_has_evidence_map(typeof(vertex_data))
             Float64(count_evidence(vertex_data))
         elseif hasfield(typeof(vertex_data), :coverage)
             Float64(length(vertex_data.coverage))

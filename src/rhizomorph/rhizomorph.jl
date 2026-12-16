@@ -17,9 +17,11 @@ edges are added only when observed.
   - `evidence-structures.jl`: Evidence entry types
   - `vertex-data.jl`: Vertex data structures for all graph types
   - `edge-data.jl`: Edge data structures for all graph types
+  - `compact-qualmer-data.jl`: Flat qualmer evidence types (`memory_profile = :compact`)
   - `evidence-functions.jl`: Evidence manipulation and query functions
   - `graph-construction.jl`: Graph construction algorithms
   - `quality-functions.jl`: Quality score utilities
+  - `compact-evidence-functions.jl`: Evidence interface for the `:compact` qualmer types
   - `graph-query.jl`: Graph query helpers
 - `fixed-length/`: Fixed-length graph builders (k-mers, qualmers, n-grams)
 - `variable-length/`: Variable-length graph builders (FASTA, FASTQ, strings)
@@ -57,8 +59,10 @@ include("core/enums.jl")
 include("core/evidence-structures.jl")
 include("core/vertex-data.jl")
 include("core/edge-data.jl")
+include("core/compact-qualmer-data.jl")
 include("core/evidence-functions.jl")
 include("core/quality-functions.jl")
+include("core/compact-evidence-functions.jl")
 include("core/graph-query.jl")
 include("core/graph-construction.jl")
 include("core/graph-type-conversions.jl")

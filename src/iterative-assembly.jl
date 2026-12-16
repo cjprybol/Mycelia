@@ -3883,6 +3883,22 @@ end
 function _indel_graph_memory_bytes(
         raw_graph::MetaGraphsNext.MetaGraph,
 )::Int
+    # A :compact qualmer graph is charged what the same evidence would occupy
+    # under :full (`Rhizomorph._compact_full_equivalent_summarysize`, the
+    # `Base.summarysize` model with no collection during the walk), not its own
+    # smaller size, and the fit rules add the :full-equivalent minus the actual
+    # compact data bytes to their live-heap readings
+    # (`_indel_graph_live_adjustment`). This keeps the gate's inputs close to what
+    # :full would see, but not identical: the :full walk below varies between
+    # calls while collection runs, the previous pass's graph is still alive and
+    # not adjusted, and `Base.gc_live_bytes` includes allocator overhead and
+    # uncollected garbage that differ by profile. Near a decision threshold the
+    # two profiles can therefore decide differently; :compact is opt-in and not a
+    # drop-in for pre-registered or benchmark runs. For a :full graph nothing
+    # changes.
+    if Mycelia.Rhizomorph._is_compact_qualmer_graph(raw_graph)
+        return Mycelia.Rhizomorph._compact_full_equivalent_summarysize(raw_graph)
+    end
     # Measure the live graph rather than inferring it from vertex count. This
     # includes actual edge topology and evidence payloads, so a small branching
     # graph cannot masquerade as cheap merely because `nv` is small.
@@ -3937,6 +3953,24 @@ function _indel_graph_memory_lower_bound(raw_graph::MetaGraphsNext.MetaGraph)::I
         total += _evidence_container_storage_bytes!(seen, raw_graph[source, target])
     end
     return total
+end
+
+# :compact data is charged the containers and quality vectors the same evidence
+# occupies under :full, so the bound equals the :full one: computed from counts on
+# Julia 1.10, where that model is verified, and measured on the materialized
+# :full object elsewhere.
+function _evidence_container_storage_bytes!(
+        seen::Base.IdSet{Any},
+        data::Mycelia.Rhizomorph.CompactQualmerData,
+)::Int
+    data in seen && return 0
+    push!(seen, data)
+    if Mycelia.Rhizomorph._COMPACT_VERIFIED_LAYOUT
+        containers, _ = Mycelia.Rhizomorph._compact_full_evidence_bytes(data)
+        return containers
+    end
+    return _evidence_container_storage_bytes!(
+        seen, Mycelia.Rhizomorph._compact_full_data(data))
 end
 
 function _evidence_container_storage_bytes!(seen::Base.IdSet{Any}, data)::Int
@@ -4056,17 +4090,25 @@ function _indel_graph_variants_fit_memory(
         measure_graph_bytes = _indel_graph_memory_bytes,
         measure_graph_lower_bound = _indel_graph_memory_lower_bound,
         read_live_bytes = _indel_gc_live_bytes,
+        measure_live_adjustment = _indel_graph_live_adjustment,
 )::Bool
     variants > 0 || throw(ArgumentError("variants must be positive, got $variants"))
     memory_limit === nothing && return true
     memory_limit <= 0 && return false
+    # Live-heap readings are raised by `_indel_graph_live_adjustment` (0 for a
+    # :full graph), computed only when a reading could admit: the adjustment is
+    # never negative, so an unadjusted reading that does not prove a fit, or that
+    # the exact rule already refuses, decides the same way adjusted.
+    adjust = _IndelLiveAdjustment(raw_graph, measure_live_adjustment)
     # Measuring the graph walks it and its evidence payloads with
     # `Base.summarysize`, which is slow on large graphs. When even `variants`
     # copies of the whole live heap fit, the graph fits too, assuming its
     # measured size does not exceed the live heap (see
     # `_indel_live_heap_proves_fit`); skip the walk.
-    _indel_live_heap_proves_fit(
-        variants, read_live_bytes(), memory_limit) && return true
+    live_bytes = read_live_bytes()
+    _indel_live_heap_proves_fit(variants, live_bytes, memory_limit) &&
+        _indel_live_heap_proves_fit(variants, adjust(live_bytes), memory_limit) &&
+        return true
     # When `variants` copies of a lower bound on the graph already exceed the
     # limit, the exact rule refuses at any live-heap reading (see
     # `_indel_graph_bytes_prove_overflow`); skip the walk. The bound is one typed
@@ -4075,8 +4117,11 @@ function _indel_graph_variants_fit_memory(
         variants, measure_graph_lower_bound(raw_graph), memory_limit) && return false
     # Otherwise measure the graph.
     graph_bytes = measure_graph_bytes(raw_graph)
+    live_bytes = read_live_bytes()
+    _indel_graph_bytes_fit(graph_bytes, variants, live_bytes, memory_limit) ||
+        return false
     return _indel_graph_bytes_fit(
-        graph_bytes, variants, read_live_bytes(), memory_limit)
+        graph_bytes, variants, adjust(live_bytes), memory_limit)
 end
 
 """
@@ -4106,6 +4151,72 @@ end
 # The live-heap reading the memory-fit rules use; tests inject their own.
 _indel_gc_live_bytes()::Int = Int(Base.gc_live_bytes())
 
+"""
+    _indel_graph_live_adjustment(raw_graph) -> Int
+
+Bytes the memory-fit rules add to a live-heap reading for `raw_graph`: 0 for a
+`:full` graph; for a `:compact` graph, the bytes its data would occupy under
+`:full` minus the bytes it occupies (`Rhizomorph._compact_live_heap_adjustment`,
+both in the `Base.summarysize` model), so the reading approximates what it would
+be with the `:full` graph alive.
+
+It does not make the readings identical: `Base.gc_live_bytes` also includes
+allocator overhead and uncollected garbage that differ by profile, and other
+graphs alive at the same time (on the corrector path, the previous pass's
+graph) are not adjusted. Near a decision threshold `:compact` can therefore
+decide differently from `:full`.
+
+The live-heap shortcut's premise (`graph_bytes <= live_bytes`, see
+`_indel_live_heap_proves_fit`) carries over: the `:compact` graph is part of the
+live heap, so `live + adjustment >= compact bytes + adjustment`, which is the
+`:full`-equivalent graph charge.
+"""
+function _indel_graph_live_adjustment(raw_graph::MetaGraphsNext.MetaGraph)::Int
+    Mycelia.Rhizomorph._is_compact_qualmer_graph(raw_graph) || return 0
+    return Mycelia.Rhizomorph._compact_live_heap_adjustment(raw_graph)
+end
+
+_indel_adjusted_live_bytes(live_bytes::Int, adjustment::Int)::Int =
+    live_bytes > typemax(Int) - adjustment ? typemax(Int) : live_bytes + adjustment
+
+"""
+    _IndelLiveAdjustment(raw_graph, measure)
+
+Applies `measure(raw_graph)` (computed once, on first use) to live-heap
+readings.
+"""
+mutable struct _IndelLiveAdjustment{G, F}
+    const raw_graph::G
+    const measure::F
+    adjustment::Union{Nothing, Int}
+end
+
+function _IndelLiveAdjustment(raw_graph, measure)
+    return _IndelLiveAdjustment(raw_graph, measure, nothing)
+end
+
+function (adjust::_IndelLiveAdjustment)(live_bytes::Int)::Int
+    adjustment = adjust.adjustment
+    if adjustment === nothing
+        adjustment = Int(adjust.measure(adjust.raw_graph))
+        adjustment >= 0 || throw(ErrorException(
+            "live-heap adjustment must not be negative, got $adjustment"))
+        adjust.adjustment = adjustment
+    end
+    return _indel_adjusted_live_bytes(live_bytes, adjustment)
+end
+
+# The live-heap reading telemetry reports: a fresh `Base.gc_live_bytes` reading,
+# as always for a `:full` graph. For a `:compact` graph (opt-in; the telemetry is
+# diagnostic) a freshly computed live adjustment is added, so it is on the same
+# scale as the readings the fit rules use, but it is not the reading any
+# particular decision used.
+function _indel_telemetry_live_bytes(raw_graph::MetaGraphsNext.MetaGraph)::Int
+    live_bytes = Int(Base.gc_live_bytes())
+    Mycelia.Rhizomorph._is_compact_qualmer_graph(raw_graph) || return live_bytes
+    return _indel_adjusted_live_bytes(live_bytes, _indel_graph_live_adjustment(raw_graph))
+end
+
 function _indel_graph_memory_telemetry(
         raw_graph::MetaGraphsNext.MetaGraph,
         variants::Int,
@@ -4121,14 +4232,14 @@ function _indel_graph_memory_telemetry(
             return Dict{String, Any}(
                 "graph_cleanup_status" => status,
                 "graph_bytes_lower_bound" => graph_bytes_lower_bound,
-                "current_live_bytes" => Int(Base.gc_live_bytes()),
+                "current_live_bytes" => _indel_telemetry_live_bytes(raw_graph),
                 "projected_graph_variants" => variants,
                 "memory_limit" => memory_limit,
             )
         end
     end
     graph_bytes = _indel_graph_memory_bytes(raw_graph)
-    current_live_bytes = Int(Base.gc_live_bytes())
+    current_live_bytes = _indel_telemetry_live_bytes(raw_graph)
     additional_bytes = _indel_additional_graph_bytes(graph_bytes, variants)
     projected_peak = current_live_bytes > typemax(Int) - additional_bytes ?
                      typemax(Int) : current_live_bytes + additional_bytes
@@ -4160,10 +4271,17 @@ function _indel_graph_memory_preflight_refuses(
         memory_limit::Union{Nothing, Int};
         measure_graph_lower_bound = _indel_graph_memory_lower_bound,
         read_live_bytes = _indel_gc_live_bytes,
+        measure_live_adjustment = _indel_graph_live_adjustment,
 )::Bool
     memory_limit === nothing && return false
     memory_limit <= 0 && return true
-    _indel_live_heap_proves_fit(2, read_live_bytes(), memory_limit) &&
+    # The adjustment (never negative) is needed only when the unadjusted reading
+    # would prove the fit; see `_indel_graph_variants_fit_memory`.
+    live_bytes = read_live_bytes()
+    _indel_live_heap_proves_fit(2, live_bytes, memory_limit) &&
+        _indel_live_heap_proves_fit(2,
+            _IndelLiveAdjustment(raw_graph, measure_live_adjustment)(live_bytes),
+            memory_limit) &&
         return false
     return _indel_graph_bytes_prove_overflow(
         2, measure_graph_lower_bound(raw_graph), memory_limit)

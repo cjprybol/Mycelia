@@ -41,7 +41,7 @@ function convert_fixed_to_variable(graph::MetaGraphsNext.MetaGraph)
     k = Kmers.ksize(typeof(first_label))
 
     first_vertex_data = graph[first_label]
-    is_quality = first_vertex_data isa QualmerVertexData
+    is_quality = first_vertex_data isa AnyQualmerVertexData
 
     graph_type = typeof(graph.graph)
     new_graph = MetaGraphsNext.MetaGraph(
@@ -158,7 +158,7 @@ function drop_quality_scores(graph::MetaGraphsNext.MetaGraph)
 
     first_vertex_data = graph[first(labels)]
 
-    if first_vertex_data isa QualmerVertexData
+    if first_vertex_data isa AnyQualmerVertexData
         return _drop_quality_kmer_graph(graph)
     elseif first_vertex_data isa QualityBioSequenceVertexData
         return _drop_quality_biosequence_graph(graph)

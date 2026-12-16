@@ -415,6 +415,9 @@ alongside k-mer observations.
 - `dataset_id::String="dataset_01"`: Dataset identifier for evidence tracking
 - `type_hint::Union{Nothing,Symbol}=nothing`: Optional alphabet hint (:DNA, :RNA, :AA)
 - `ambiguous_action::Symbol=:dna`: Resolution for ambiguous alphabets (:dna, :rna, :aa, :error)
+- `memory_profile::Symbol=:full`: per-observation evidence storage, `:full`
+  (`QualmerVertexData`) or `:compact` (`CompactQualmerVertexData`, same evidence
+  in flat arrays)
 
 # Returns
 - `MetaGraphsNext.MetaGraph`: Strand-specific qualmer graph with quality-aware evidence
@@ -426,11 +429,13 @@ function build_qualmer_graph_singlestrand(
         type_hint::Union{Nothing, Symbol} = nothing,
         ambiguous_action::Symbol = :dna,
         min_count::Int = 1,
-        count_canonical::Bool = false
+        count_canonical::Bool = false,
+        memory_profile::Symbol = :full
 )
     if isempty(records)
         throw(ArgumentError("Cannot build graph from empty record set"))
     end
+    storage = _qualmer_storage(memory_profile)
 
     sequence_alphabet = _infer_sequence_alphabet(
         records;
@@ -449,13 +454,13 @@ function build_qualmer_graph_singlestrand(
     # Dispatch to type-stable core function
     if sequence_alphabet == :DNA
         return _build_qualmer_graph_core(records, Val(k), Kmers.DNAKmer{k}, dataset_id;
-            min_count = min_count, count_canonical = count_canonical)
+            min_count = min_count, count_canonical = count_canonical, storage = storage)
     elseif sequence_alphabet == :RNA
         return _build_qualmer_graph_core(records, Val(k), Kmers.RNAKmer{k}, dataset_id;
-            min_count = min_count, count_canonical = count_canonical)
+            min_count = min_count, count_canonical = count_canonical, storage = storage)
     elseif sequence_alphabet == :AA
         return _build_qualmer_graph_core(records, Val(k), Kmers.AAKmer{k}, dataset_id;
-            min_count = min_count, count_canonical = count_canonical)
+            min_count = min_count, count_canonical = count_canonical, storage = storage)
     else
         error("Unsupported sequence type for qualmer graph: $sequence_alphabet")
     end
@@ -473,7 +478,8 @@ function _build_qualmer_graph_core(
         ::Type{KmerType},
         dataset_id::String;
         min_count::Int = 1,
-        count_canonical::Bool = false
+        count_canonical::Bool = false,
+        storage::Union{_FullQualmerStorage, _CompactQualmerStorage} = _FullQualmerStorage()
 ) where {K, KmerType <: Kmers.Kmer}
     min_count >= 1 ||
         throw(ArgumentError("min_count must be >= 1, got $(min_count)"))
@@ -518,8 +524,8 @@ function _build_qualmer_graph_core(
     graph = MetaGraphsNext.MetaGraph(
         Graphs.DiGraph();
         label_type = ActualKmerType,
-        vertex_data_type = QualmerVertexData{ActualKmerType},
-        edge_data_type = QualmerEdgeData,
+        vertex_data_type = _qualmer_vertex_type(storage, ActualKmerType),
+        edge_data_type = _qualmer_edge_type(storage),
         weight_function = compute_edge_weight
     )
 
@@ -551,83 +557,91 @@ function _build_qualmer_graph_core(
         end
     end
 
-    # Process each record
-    for record in records
-        observation_id = String(split(FASTX.identifier(record), ' ')[1])
-        sequence = FASTX.sequence(SeqType, record)
-        quality = Vector{UInt8}(FASTX.quality(record))
+    # :compact: O(1) amortized insertions while this build holds the index.
+    index_table = _compact_begin_index!(storage)
+    try
 
-        # Extract k-mers with positions
-        # DNA/RNA iterators return (kmer, position), AA iterators return just kmer
-        kmers_with_positions = if is_aa
-            # FwAAMers returns just k-mers, need to manually add positions
-            [(kmer, i) for (i, kmer) in enumerate(KmerIterator(sequence))]
-        else
-            # UnambiguousDNAMers/RNAMers return (kmer, position) tuples
-            collect(KmerIterator(sequence))
-        end
+        # Process each record
+        for record in records
+            observation_id = String(split(FASTX.identifier(record), ' ')[1])
+            sequence = FASTX.sequence(SeqType, record)
+            quality = Vector{UInt8}(FASTX.quality(record))
 
-        # Add vertices and evidence
-        for (kmer, position) in kmers_with_positions
-            # Coverage prefilter: skip low-count k-mers and their evidence.
-            if min_count > 1 &&
-               get(kmer_counts, use_canonical ? BioSequences.canonical(kmer) : kmer,
-                UInt32(0)) < min_count
-                continue
+            # Extract k-mers with positions
+            # DNA/RNA iterators return (kmer, position), AA iterators return just kmer
+            kmers_with_positions = if is_aa
+                # FwAAMers returns just k-mers, need to manually add positions
+                [(kmer, i) for (i, kmer) in enumerate(KmerIterator(sequence))]
+            else
+                # UnambiguousDNAMers/RNAMers return (kmer, position) tuples
+                collect(KmerIterator(sequence))
             end
 
-            # Create vertex if it doesn't exist
-            if !haskey(graph, kmer)
-                vertex_data = QualmerVertexData(kmer)
-                graph[kmer] = vertex_data
-            end
-
-            # Extract quality scores for this k-mer
-            kmer_quality = quality[position:(position + K - 1)]
-
-            # Add evidence to vertex
-            vertex_data = graph[kmer]
-            add_evidence!(vertex_data, dataset_id, observation_id,
-                QualityEvidenceEntry(position, Forward, kmer_quality))
-        end
-
-        # Add edges between consecutive k-mers
-        for i in 1:(length(kmers_with_positions) - 1)
-            src_kmer, src_pos = kmers_with_positions[i]
-            dst_kmer, dst_pos = kmers_with_positions[i + 1]
-
-            # Coverage prefilter: skip edge unless BOTH endpoints survive.
-            if min_count > 1 &&
-               (get(
-                kmer_counts, use_canonical ? BioSequences.canonical(src_kmer) : src_kmer,
-                UInt32(0)) < min_count ||
-                get(
-                kmer_counts, use_canonical ? BioSequences.canonical(dst_kmer) : dst_kmer,
-                UInt32(0)) < min_count)
-                continue
-            end
-
-            # Only add edge if positions are consecutive
-            if dst_pos == src_pos + 1
-                # Create edge if it doesn't exist
-                if !haskey(graph, src_kmer, dst_kmer)
-                    edge_data = QualmerEdgeData()
-                    graph[src_kmer, dst_kmer] = edge_data
+            # Add vertices and evidence
+            for (kmer, position) in kmers_with_positions
+                # Coverage prefilter: skip low-count k-mers and their evidence.
+                if min_count > 1 &&
+                   get(kmer_counts, use_canonical ? BioSequences.canonical(kmer) : kmer,
+                    UInt32(0)) < min_count
+                    continue
                 end
 
-                # Extract quality scores for both k-mers
-                src_quality = quality[src_pos:(src_pos + K - 1)]
-                dst_quality = quality[dst_pos:(dst_pos + K - 1)]
+                # Create vertex if it doesn't exist
+                if !haskey(graph, kmer)
+                    vertex_data = _new_qualmer_vertex(storage, kmer)
+                    graph[kmer] = vertex_data
+                end
 
-                # Add evidence to edge
-                edge_data = graph[src_kmer, dst_kmer]
-                add_evidence!(edge_data, dataset_id, observation_id,
-                    EdgeQualityEvidenceEntry(src_pos, dst_pos, Forward,
-                        src_quality, dst_quality))
+                # Extract quality scores for this k-mer
+                kmer_quality = quality[position:(position + K - 1)]
+
+                # Add evidence to vertex
+                vertex_data = graph[kmer]
+                add_evidence!(vertex_data, dataset_id, observation_id,
+                    QualityEvidenceEntry(position, Forward, kmer_quality))
+            end
+
+            # Add edges between consecutive k-mers
+            for i in 1:(length(kmers_with_positions) - 1)
+                src_kmer, src_pos = kmers_with_positions[i]
+                dst_kmer, dst_pos = kmers_with_positions[i + 1]
+
+                # Coverage prefilter: skip edge unless BOTH endpoints survive.
+                if min_count > 1 &&
+                   (get(
+                    kmer_counts, use_canonical ? BioSequences.canonical(src_kmer) : src_kmer,
+                    UInt32(0)) < min_count ||
+                    get(
+                    kmer_counts, use_canonical ? BioSequences.canonical(dst_kmer) : dst_kmer,
+                    UInt32(0)) < min_count)
+                    continue
+                end
+
+                # Only add edge if positions are consecutive
+                if dst_pos == src_pos + 1
+                    # Create edge if it doesn't exist
+                    if !haskey(graph, src_kmer, dst_kmer)
+                        edge_data = _new_qualmer_edge(storage)
+                        graph[src_kmer, dst_kmer] = edge_data
+                    end
+
+                    # Extract quality scores for both k-mers
+                    src_quality = quality[src_pos:(src_pos + K - 1)]
+                    dst_quality = quality[dst_pos:(dst_pos + K - 1)]
+
+                    # Add evidence to edge
+                    edge_data = graph[src_kmer, dst_kmer]
+                    add_evidence!(edge_data, dataset_id, observation_id,
+                        EdgeQualityEvidenceEntry(src_pos, dst_pos, Forward,
+                            src_quality, dst_quality))
+                end
             end
         end
-    end
 
+    finally
+        # Released on every exit, so a failed build leaves no index attached.
+        _compact_end_index!(index_table)
+    end
     return graph
 end
 
@@ -655,7 +669,8 @@ function build_qualmer_graph_doublestrand(
         dataset_id::String = "dataset_01",
         type_hint::Union{Nothing, Symbol} = nothing,
         ambiguous_action::Symbol = :dna,
-        min_count::Int = 1
+        min_count::Int = 1,
+        memory_profile::Symbol = :full
 )
     if isempty(records)
         throw(ArgumentError("Cannot build graph from empty record set"))
@@ -670,7 +685,8 @@ function build_qualmer_graph_doublestrand(
         type_hint = type_hint,
         ambiguous_action = ambiguous_action,
         min_count = min_count,
-        count_canonical = true
+        count_canonical = true,
+        memory_profile = memory_profile
     )
 
     # Convert to doublestrand representation (replicate vertices/edges). The
@@ -712,7 +728,8 @@ function add_observations_to_graph!(
         KmerType = typeof(first(MetaGraphsNext.labels(graph)))
         first_label = first(MetaGraphsNext.labels(graph))
         vertex_data = graph[first_label]
-        is_quality_aware = vertex_data isa QualmerVertexData
+        is_quality_aware = vertex_data isa AnyQualmerVertexData
+        qualmer_storage = _qualmer_storage_of(vertex_data)
     else
         # Empty graph - need to infer from first record
         error("Cannot add observations to empty graph. Use build_*_graph_singlestrand instead.")
@@ -749,77 +766,85 @@ function add_observations_to_graph!(
         error("Unsupported k-mer type in graph: $KmerType")
     end
 
-    # Process each record
-    for record in records
-        observation_id = String(split(FASTX.identifier(record), ' ')[1])
-        sequence = FASTX.sequence(SeqType, record)
+    # :compact: O(1) amortized insertions while this call holds the index.
+    index_table = is_quality_aware ? _compact_begin_index!(qualmer_storage) : nothing
+    try
 
-        if is_quality_aware
-            quality = Vector{UInt8}(FASTX.quality(record))
-        end
-
-        # Extract k-mers with positions
-        kmers_with_positions = collect(KmerIterator(sequence))
-
-        # Add vertices and evidence
-        for (kmer, position) in kmers_with_positions
-            # Create vertex if it doesn't exist
-            if !haskey(graph, kmer)
-                if is_quality_aware
-                    vertex_data = QualmerVertexData(kmer)
-                else
-                    vertex_data = KmerVertexData(kmer)
-                end
-                graph[kmer] = vertex_data
-            end
-
-            # Add evidence to vertex
-            vertex_data = graph[kmer]
+        # Process each record
+        for record in records
+            observation_id = String(split(FASTX.identifier(record), ' ')[1])
+            sequence = FASTX.sequence(SeqType, record)
 
             if is_quality_aware
-                kmer_quality = quality[position:(position + k - 1)]
-                add_evidence!(vertex_data, dataset_id, observation_id,
-                    QualityEvidenceEntry(position, Forward, kmer_quality))
-            else
-                add_evidence!(vertex_data, dataset_id, observation_id,
-                    EvidenceEntry(position, Forward))
+                quality = Vector{UInt8}(FASTX.quality(record))
             end
-        end
 
-        # Add edges between consecutive k-mers
-        for i in 1:(length(kmers_with_positions) - 1)
-            src_kmer, src_pos = kmers_with_positions[i]
-            dst_kmer, dst_pos = kmers_with_positions[i + 1]
+            # Extract k-mers with positions
+            kmers_with_positions = collect(KmerIterator(sequence))
 
-            # Only add edge if positions are consecutive
-            if dst_pos == src_pos + 1
-                # Create edge if it doesn't exist
-                if !haskey(graph, src_kmer, dst_kmer)
+            # Add vertices and evidence
+            for (kmer, position) in kmers_with_positions
+                # Create vertex if it doesn't exist
+                if !haskey(graph, kmer)
                     if is_quality_aware
-                        edge_data = QualmerEdgeData()
+                        vertex_data = _new_qualmer_vertex(qualmer_storage, kmer)
                     else
-                        edge_data = KmerEdgeData()
+                        vertex_data = KmerVertexData(kmer)
                     end
-                    graph[src_kmer, dst_kmer] = edge_data
+                    graph[kmer] = vertex_data
                 end
 
-                # Add evidence to edge
-                edge_data = graph[src_kmer, dst_kmer]
+                # Add evidence to vertex
+                vertex_data = graph[kmer]
 
                 if is_quality_aware
-                    src_quality = quality[src_pos:(src_pos + k - 1)]
-                    dst_quality = quality[dst_pos:(dst_pos + k - 1)]
-                    add_evidence!(edge_data, dataset_id, observation_id,
-                        EdgeQualityEvidenceEntry(src_pos, dst_pos, Forward,
-                            src_quality, dst_quality))
+                    kmer_quality = quality[position:(position + k - 1)]
+                    add_evidence!(vertex_data, dataset_id, observation_id,
+                        QualityEvidenceEntry(position, Forward, kmer_quality))
                 else
-                    add_evidence!(edge_data, dataset_id, observation_id,
-                        EdgeEvidenceEntry(src_pos, dst_pos, Forward))
+                    add_evidence!(vertex_data, dataset_id, observation_id,
+                        EvidenceEntry(position, Forward))
+                end
+            end
+
+            # Add edges between consecutive k-mers
+            for i in 1:(length(kmers_with_positions) - 1)
+                src_kmer, src_pos = kmers_with_positions[i]
+                dst_kmer, dst_pos = kmers_with_positions[i + 1]
+
+                # Only add edge if positions are consecutive
+                if dst_pos == src_pos + 1
+                    # Create edge if it doesn't exist
+                    if !haskey(graph, src_kmer, dst_kmer)
+                        if is_quality_aware
+                            edge_data = _new_qualmer_edge(qualmer_storage)
+                        else
+                            edge_data = KmerEdgeData()
+                        end
+                        graph[src_kmer, dst_kmer] = edge_data
+                    end
+
+                    # Add evidence to edge
+                    edge_data = graph[src_kmer, dst_kmer]
+
+                    if is_quality_aware
+                        src_quality = quality[src_pos:(src_pos + k - 1)]
+                        dst_quality = quality[dst_pos:(dst_pos + k - 1)]
+                        add_evidence!(edge_data, dataset_id, observation_id,
+                            EdgeQualityEvidenceEntry(src_pos, dst_pos, Forward,
+                                src_quality, dst_quality))
+                    else
+                        add_evidence!(edge_data, dataset_id, observation_id,
+                            EdgeEvidenceEntry(src_pos, dst_pos, Forward))
+                    end
                 end
             end
         end
-    end
 
+    finally
+        # Released on every exit, so a failed build leaves no index attached.
+        _compact_end_index!(index_table)
+    end
     return graph
 end
 
@@ -936,7 +961,8 @@ function build_qualmer_graph_canonical(
         dataset_id::String = "dataset_01",
         type_hint::Union{Nothing, Symbol} = nothing,
         ambiguous_action::Symbol = :dna,
-        min_count::Int = 1
+        min_count::Int = 1,
+        memory_profile::Symbol = :full
 )
     if isempty(records)
         throw(ArgumentError("Cannot build graph from empty record set"))
@@ -951,7 +977,8 @@ function build_qualmer_graph_canonical(
         type_hint = type_hint,
         ambiguous_action = ambiguous_action,
         min_count = min_count,
-        count_canonical = true
+        count_canonical = true,
+        memory_profile = memory_profile
     )
 
     # Convert to canonical representation
@@ -1119,8 +1146,9 @@ function _convert_to_doublestrand(singlestrand_graph; consume_input::Bool)
         error("Cannot create doublestrand graph for amino acid sequences (no reverse complement)")
     end
 
-    # Check if this is a reduced (non-full) graph
-    is_reduced = !hasfield(VertexDataType, :evidence)
+    # Check if this is a reduced (non-full) graph. `:compact` qualmer data holds
+    # full evidence behind a read-only `.evidence` view, so it takes this path.
+    is_reduced = !_type_has_evidence_map(VertexDataType)
 
     if is_reduced
         return _convert_to_doublestrand_reduced(singlestrand_graph)
@@ -1143,104 +1171,121 @@ function _convert_to_doublestrand(singlestrand_graph; consume_input::Bool)
         weight_function = compute_edge_weight
     )
 
-    # Add all forward vertices with copied evidence containers, so merging
-    # reverse-complement evidence below never mutates the input graph (unless the
-    # caller consumes the input, which then shares its Sets with the result).
-    take_evidence = consume_input ? _move_evidence_containers : _copy_evidence_data
-    for kmer in MetaGraphsNext.labels(singlestrand_graph)
-        doublestrand_graph[kmer] = take_evidence(singlestrand_graph[kmer])
-    end
-    vertex_flips, vertex_offsets = consume_input ?
+    # :compact: O(1) amortized insertions while this conversion holds the index.
+    index_table = _compact_begin_index!(first_vertex)
+    try
+
+        # Add all forward vertices with copied evidence containers, so merging
+        # reverse-complement evidence below never mutates the input graph (unless the
+        # caller consumes the input, which then shares its Sets with the result).
+        take_evidence = consume_input ? _move_evidence_containers : _copy_evidence_data
+        for kmer in MetaGraphsNext.labels(singlestrand_graph)
+            doublestrand_graph[kmer] = take_evidence(singlestrand_graph[kmer])
+        end
+        # `:compact` data: the forward copies above own their arrays (nothing is
+        # shared with the input), so each vertex's flipped entries are read from the
+        # input as they are added, in `:full` order, without materializing entries.
+        compact_vertices = VertexDataType <: CompactQualmerVertexData
+        vertex_flips, vertex_offsets = consume_input && !compact_vertices ?
+                                       _flipped_evidence_by_item(
+            MetaGraphsNext.labels(singlestrand_graph),
+            kmer -> singlestrand_graph[kmer]) : (nothing, nothing)
+
+        # Add the reverse-complement image of every vertex's evidence. Evidence is
+        # read from the unmodified input graph, so each forward observation is
+        # flipped exactly once. A palindromic k-mer (rc == kmer) receives its own
+        # flipped evidence: it is observed on both strands, so its coverage is 2x.
+        for (kmer_index, kmer) in enumerate(MetaGraphsNext.labels(singlestrand_graph))
+            rc_kmer = BioSequences.reverse_complement(kmer)
+            vertex_data = singlestrand_graph[kmer]
+
+            if !haskey(doublestrand_graph, rc_kmer)
+                doublestrand_graph[rc_kmer] = if VertexDataType <: KmerVertexData
+                    KmerVertexData(rc_kmer)
+                elseif VertexDataType <: AnyQualmerVertexData
+                    _new_qualmer_vertex(_qualmer_storage_of(first_vertex), rc_kmer)
+                else
+                    error("Unsupported vertex data type: $(VertexDataType)")
+                end
+            end
+            rc_vertex_data = doublestrand_graph[rc_kmer]
+
+            if compact_vertices
+                _compact_add_flipped_evidence!(rc_vertex_data, vertex_data)
+            elseif consume_input
+                for entry_index in vertex_offsets[kmer_index]:(vertex_offsets[kmer_index + 1] - 1)
+                    dataset_id, obs_id, flipped = vertex_flips[entry_index]
+                    add_evidence!(rc_vertex_data, dataset_id, obs_id, flipped)
+                end
+            else
+                for (dataset_id, observations) in vertex_data.evidence
+                    for (obs_id, evidence_set) in observations
+                        for evidence in evidence_set
+                            add_evidence!(rc_vertex_data, dataset_id, obs_id,
+                                flip_evidence_strand(evidence))
+                        end
+                    end
+                end
+            end
+        end
+        vertex_flips = nothing
+
+        # Add all forward edges with copied evidence containers
+        for (src_kmer, dst_kmer) in MetaGraphsNext.edge_labels(singlestrand_graph)
+            doublestrand_graph[src_kmer, dst_kmer] = take_evidence(
+                singlestrand_graph[src_kmer, dst_kmer]
+            )
+        end
+        compact_edges = EdgeDataType <: CompactQualmerEdgeData
+        edge_flips, edge_offsets = consume_input && !compact_edges ?
                                    _flipped_evidence_by_item(
-        MetaGraphsNext.labels(singlestrand_graph),
-        kmer -> singlestrand_graph[kmer]) : (nothing, nothing)
+            MetaGraphsNext.edge_labels(singlestrand_graph),
+            edge -> singlestrand_graph[edge...]) : (nothing, nothing)
 
-    # Add the reverse-complement image of every vertex's evidence. Evidence is
-    # read from the unmodified input graph, so each forward observation is
-    # flipped exactly once. A palindromic k-mer (rc == kmer) receives its own
-    # flipped evidence: it is observed on both strands, so its coverage is 2x.
-    for (kmer_index, kmer) in enumerate(MetaGraphsNext.labels(singlestrand_graph))
-        rc_kmer = BioSequences.reverse_complement(kmer)
-        vertex_data = singlestrand_graph[kmer]
+        # Add all reverse complement edges (with REVERSED direction), merging into
+        # the existing edge when the RC edge was itself observed or is the same
+        # edge (self-reverse-complement edge, dst == rc(src): weight becomes 2x).
+        for (edge_index, (src_kmer, dst_kmer)) in
+            enumerate(MetaGraphsNext.edge_labels(singlestrand_graph))
+            # RC edge: reverse_complement(dst) → reverse_complement(src)
+            rc_src = BioSequences.reverse_complement(dst_kmer)
+            rc_dst = BioSequences.reverse_complement(src_kmer)
+            edge_data = singlestrand_graph[src_kmer, dst_kmer]
 
-        if !haskey(doublestrand_graph, rc_kmer)
-            doublestrand_graph[rc_kmer] = if VertexDataType <: KmerVertexData
-                KmerVertexData(rc_kmer)
-            elseif VertexDataType <: QualmerVertexData
-                QualmerVertexData(rc_kmer)
+            if !haskey(doublestrand_graph, rc_src, rc_dst)
+                doublestrand_graph[rc_src, rc_dst] = if EdgeDataType <: KmerEdgeData
+                    KmerEdgeData()
+                elseif EdgeDataType <: AnyQualmerEdgeData
+                    _new_qualmer_edge(_qualmer_storage_of(first_vertex))
+                else
+                    error("Unsupported edge data type: $(EdgeDataType)")
+                end
+            end
+            rc_edge_data = doublestrand_graph[rc_src, rc_dst]
+
+            if compact_edges
+                _compact_add_flipped_evidence!(rc_edge_data, edge_data)
+            elseif consume_input
+                for entry_index in edge_offsets[edge_index]:(edge_offsets[edge_index + 1] - 1)
+                    dataset_id, obs_id, flipped = edge_flips[entry_index]
+                    add_evidence!(rc_edge_data, dataset_id, obs_id, flipped)
+                end
             else
-                error("Unsupported vertex data type: $(VertexDataType)")
-            end
-        end
-        rc_vertex_data = doublestrand_graph[rc_kmer]
-
-        if consume_input
-            for entry_index in vertex_offsets[kmer_index]:(vertex_offsets[kmer_index + 1] - 1)
-                dataset_id, obs_id, flipped = vertex_flips[entry_index]
-                add_evidence!(rc_vertex_data, dataset_id, obs_id, flipped)
-            end
-        else
-            for (dataset_id, observations) in vertex_data.evidence
-                for (obs_id, evidence_set) in observations
-                    for evidence in evidence_set
-                        add_evidence!(rc_vertex_data, dataset_id, obs_id,
-                            flip_evidence_strand(evidence))
+                for (dataset_id, observations) in edge_data.evidence
+                    for (obs_id, evidence_set) in observations
+                        for evidence in evidence_set
+                            add_evidence!(rc_edge_data, dataset_id, obs_id,
+                                flip_evidence_strand(evidence))
+                        end
                     end
                 end
             end
         end
+
+    finally
+        # Released on every exit, so a failed build leaves no index attached.
+        _compact_end_index!(index_table)
     end
-    vertex_flips = nothing
-
-    # Add all forward edges with copied evidence containers
-    for (src_kmer, dst_kmer) in MetaGraphsNext.edge_labels(singlestrand_graph)
-        doublestrand_graph[src_kmer, dst_kmer] = take_evidence(
-            singlestrand_graph[src_kmer, dst_kmer]
-        )
-    end
-    edge_flips, edge_offsets = consume_input ?
-                               _flipped_evidence_by_item(
-        MetaGraphsNext.edge_labels(singlestrand_graph),
-        edge -> singlestrand_graph[edge...]) : (nothing, nothing)
-
-    # Add all reverse complement edges (with REVERSED direction), merging into
-    # the existing edge when the RC edge was itself observed or is the same
-    # edge (self-reverse-complement edge, dst == rc(src): weight becomes 2x).
-    for (edge_index, (src_kmer, dst_kmer)) in
-        enumerate(MetaGraphsNext.edge_labels(singlestrand_graph))
-        # RC edge: reverse_complement(dst) → reverse_complement(src)
-        rc_src = BioSequences.reverse_complement(dst_kmer)
-        rc_dst = BioSequences.reverse_complement(src_kmer)
-        edge_data = singlestrand_graph[src_kmer, dst_kmer]
-
-        if !haskey(doublestrand_graph, rc_src, rc_dst)
-            doublestrand_graph[rc_src, rc_dst] = if EdgeDataType <: KmerEdgeData
-                KmerEdgeData()
-            elseif EdgeDataType <: QualmerEdgeData
-                QualmerEdgeData()
-            else
-                error("Unsupported edge data type: $(EdgeDataType)")
-            end
-        end
-        rc_edge_data = doublestrand_graph[rc_src, rc_dst]
-
-        if consume_input
-            for entry_index in edge_offsets[edge_index]:(edge_offsets[edge_index + 1] - 1)
-                dataset_id, obs_id, flipped = edge_flips[entry_index]
-                add_evidence!(rc_edge_data, dataset_id, obs_id, flipped)
-            end
-        else
-            for (dataset_id, observations) in edge_data.evidence
-                for (obs_id, evidence_set) in observations
-                    for evidence in evidence_set
-                        add_evidence!(rc_edge_data, dataset_id, obs_id,
-                            flip_evidence_strand(evidence))
-                    end
-                end
-            end
-        end
-    end
-
     return doublestrand_graph
 end
 
@@ -1289,8 +1334,8 @@ function convert_to_canonical(singlestrand_graph)
         error("Cannot create doublestrand graph for amino acid sequences (no reverse complement)")
     end
 
-    # Check if this is a reduced (non-full) graph
-    is_reduced = !hasfield(VertexDataType, :evidence)
+    # Check if this is a reduced (non-full) graph (`:compact` is not reduced).
+    is_reduced = !_type_has_evidence_map(VertexDataType)
 
     if is_reduced
         return _convert_to_canonical_reduced(singlestrand_graph)
@@ -1314,67 +1359,49 @@ function convert_to_canonical(singlestrand_graph)
         weight_function = compute_edge_weight
     )
 
-    # Track which k-mers we've already processed
-    processed = Set{KmerType}()
+    # :compact: O(1) amortized insertions while this conversion holds the index.
+    index_table = _compact_begin_index!(first_vertex)
+    try
 
-    # Process all vertices
-    for kmer in MetaGraphsNext.labels(singlestrand_graph)
-        if kmer in processed
-            continue
-        end
+        # Track which k-mers we've already processed
+        processed = Set{KmerType}()
 
-        # Get canonical form
-        canon_kmer = BioSequences.canonical(kmer)
-        rc_kmer = BioSequences.reverse_complement(kmer)
-
-        # Mark both as processed
-        push!(processed, kmer)
-        push!(processed, rc_kmer)
-
-        # Get vertex data for forward strand
-        fwd_data = singlestrand_graph[kmer]
-
-        # Create or get canonical vertex
-        if !haskey(canonical_graph, canon_kmer)
-            # Create new vertex with canonical k-mer
-            if VertexDataType <: KmerVertexData
-                canonical_graph[canon_kmer] = KmerVertexData(canon_kmer)
-            else  # QualmerVertexData
-                canonical_graph[canon_kmer] = QualmerVertexData(canon_kmer)
+        # Process all vertices
+        for kmer in MetaGraphsNext.labels(singlestrand_graph)
+            if kmer in processed
+                continue
             end
-        end
 
-        canon_vertex = canonical_graph[canon_kmer]
+            # Get canonical form
+            canon_kmer = BioSequences.canonical(kmer)
+            rc_kmer = BioSequences.reverse_complement(kmer)
 
-        # Add forward strand evidence
-        for (dataset_id, observations) in fwd_data.evidence
-            for (obs_id, evidence_set) in observations
-                for evidence in evidence_set
-                    # If kmer != canon_kmer, we need to flip the strand
-                    final_evidence = if kmer != canon_kmer
-                        flip_evidence_strand(evidence)
-                    else
-                        evidence
-                    end
-                    add_evidence!(canon_vertex, dataset_id, obs_id, final_evidence)
+            # Mark both as processed
+            push!(processed, kmer)
+            push!(processed, rc_kmer)
+
+            # Get vertex data for forward strand
+            fwd_data = singlestrand_graph[kmer]
+
+            # Create or get canonical vertex
+            if !haskey(canonical_graph, canon_kmer)
+                # Create new vertex with canonical k-mer
+                if VertexDataType <: KmerVertexData
+                    canonical_graph[canon_kmer] = KmerVertexData(canon_kmer)
+                else  # QualmerVertexData or CompactQualmerVertexData
+                    canonical_graph[canon_kmer] = _new_qualmer_vertex(
+                        _qualmer_storage_of(first_vertex), canon_kmer)
                 end
             end
-        end
 
-        # Add reverse complement evidence if it exists. A palindromic k-mer
-        # (rc_kmer == kmer == canon_kmer) is its own reverse complement: every
-        # observation is also an observation of the reverse strand, so it is
-        # recorded a second time with the strand flipped (coverage 2x).
-        # Re-adding the unflipped entry would be de-duplicated by the
-        # evidence Set and count the palindrome on one strand only.
-        if haskey(singlestrand_graph, rc_kmer)
-            rc_data = singlestrand_graph[rc_kmer]
-            is_palindrome = rc_kmer == kmer
-            for (dataset_id, observations) in rc_data.evidence
+            canon_vertex = canonical_graph[canon_kmer]
+
+            # Add forward strand evidence
+            for (dataset_id, observations) in fwd_data.evidence
                 for (obs_id, evidence_set) in observations
                     for evidence in evidence_set
-                        # Flip strand for RC evidence
-                        final_evidence = if rc_kmer != canon_kmer || is_palindrome
+                        # If kmer != canon_kmer, we need to flip the strand
+                        final_evidence = if kmer != canon_kmer
                             flip_evidence_strand(evidence)
                         else
                             evidence
@@ -1383,52 +1410,80 @@ function convert_to_canonical(singlestrand_graph)
                     end
                 end
             end
-        end
-    end
 
-    # Process edges (similar approach)
-    for (src_kmer, dst_kmer) in MetaGraphsNext.edge_labels(singlestrand_graph)
-        canon_src = BioSequences.canonical(src_kmer)
-        canon_dst = BioSequences.canonical(dst_kmer)
-
-        # Create edge if it doesn't exist
-        if !haskey(canonical_graph, canon_src, canon_dst)
-            if EdgeDataType == KmerEdgeData
-                canonical_graph[canon_src, canon_dst] = KmerEdgeData()
-            else
-                canonical_graph[canon_src, canon_dst] = QualmerEdgeData()
-            end
-        end
-
-        # Add edge evidence
-        edge_data = singlestrand_graph[src_kmer, dst_kmer]
-        canon_edge = canonical_graph[canon_src, canon_dst]
-        # A self-reverse-complement edge (dst == rc(src)) is its own
-        # reverse-complement image, so each observation is also recorded with
-        # the strand flipped: the canonical self-loop weight is 2x, matching
-        # the palindromic-vertex rule above and the double-strand graph.
-        is_self_rc_edge = dst_kmer == BioSequences.reverse_complement(src_kmer)
-
-        for (dataset_id, observations) in edge_data.evidence
-            for (obs_id, evidence_set) in observations
-                for evidence in evidence_set
-                    # Flip strand if needed
-                    needs_flip = (src_kmer != canon_src) || (dst_kmer != canon_dst)
-                    final_evidence = if needs_flip
-                        flip_evidence_strand(evidence)
-                    else
-                        evidence
-                    end
-                    add_evidence!(canon_edge, dataset_id, obs_id, final_evidence)
-                    if is_self_rc_edge
-                        add_evidence!(canon_edge, dataset_id, obs_id,
-                            flip_evidence_strand(final_evidence))
+            # Add reverse complement evidence if it exists. A palindromic k-mer
+            # (rc_kmer == kmer == canon_kmer) is its own reverse complement: every
+            # observation is also an observation of the reverse strand, so it is
+            # recorded a second time with the strand flipped (coverage 2x).
+            # Re-adding the unflipped entry would be de-duplicated by the
+            # evidence Set and count the palindrome on one strand only.
+            if haskey(singlestrand_graph, rc_kmer)
+                rc_data = singlestrand_graph[rc_kmer]
+                is_palindrome = rc_kmer == kmer
+                for (dataset_id, observations) in rc_data.evidence
+                    for (obs_id, evidence_set) in observations
+                        for evidence in evidence_set
+                            # Flip strand for RC evidence
+                            final_evidence = if rc_kmer != canon_kmer || is_palindrome
+                                flip_evidence_strand(evidence)
+                            else
+                                evidence
+                            end
+                            add_evidence!(canon_vertex, dataset_id, obs_id, final_evidence)
+                        end
                     end
                 end
             end
         end
-    end
 
+        # Process edges (similar approach)
+        for (src_kmer, dst_kmer) in MetaGraphsNext.edge_labels(singlestrand_graph)
+            canon_src = BioSequences.canonical(src_kmer)
+            canon_dst = BioSequences.canonical(dst_kmer)
+
+            # Create edge if it doesn't exist
+            if !haskey(canonical_graph, canon_src, canon_dst)
+                if EdgeDataType == KmerEdgeData
+                    canonical_graph[canon_src, canon_dst] = KmerEdgeData()
+                else
+                    canonical_graph[canon_src, canon_dst] = _new_qualmer_edge(
+                        _qualmer_storage_of(first_vertex))
+                end
+            end
+
+            # Add edge evidence
+            edge_data = singlestrand_graph[src_kmer, dst_kmer]
+            canon_edge = canonical_graph[canon_src, canon_dst]
+            # A self-reverse-complement edge (dst == rc(src)) is its own
+            # reverse-complement image, so each observation is also recorded with
+            # the strand flipped: the canonical self-loop weight is 2x, matching
+            # the palindromic-vertex rule above and the double-strand graph.
+            is_self_rc_edge = dst_kmer == BioSequences.reverse_complement(src_kmer)
+
+            for (dataset_id, observations) in edge_data.evidence
+                for (obs_id, evidence_set) in observations
+                    for evidence in evidence_set
+                        # Flip strand if needed
+                        needs_flip = (src_kmer != canon_src) || (dst_kmer != canon_dst)
+                        final_evidence = if needs_flip
+                            flip_evidence_strand(evidence)
+                        else
+                            evidence
+                        end
+                        add_evidence!(canon_edge, dataset_id, obs_id, final_evidence)
+                        if is_self_rc_edge
+                            add_evidence!(canon_edge, dataset_id, obs_id,
+                                flip_evidence_strand(final_evidence))
+                        end
+                    end
+                end
+            end
+        end
+
+    finally
+        # Released on every exit, so a failed build leaves no index attached.
+        _compact_end_index!(index_table)
+    end
     return canonical_graph
 end
 
@@ -1463,10 +1518,11 @@ function convert_to_singlestrand(doublestrand_graph)
     end
 
     VertexDataType = typeof(first_vertex)
+    qualmer_storage = _qualmer_storage_of(first_vertex)
     EdgeDataType = if VertexDataType <: KmerVertexData
         KmerEdgeData
     else
-        QualmerEdgeData
+        _qualmer_edge_type(qualmer_storage)
     end
 
     # Create new singlestrand graph
@@ -1479,101 +1535,112 @@ function convert_to_singlestrand(doublestrand_graph)
         weight_function = compute_edge_weight
     )
 
-    # Process each canonical k-mer
-    for canon_kmer in MetaGraphsNext.labels(doublestrand_graph)
-        rc_kmer = BioSequences.reverse_complement(canon_kmer)
-        canon_vertex = doublestrand_graph[canon_kmer]
+    # :compact: O(1) amortized insertions while this conversion holds the index.
+    index_table = _compact_begin_index!(first_vertex)
+    try
 
-        # Create forward k-mer vertex if it doesn't exist
-        if !haskey(singlestrand_graph, canon_kmer)
-            if VertexDataType <: KmerVertexData
-                singlestrand_graph[canon_kmer] = KmerVertexData(canon_kmer)
-            else
-                singlestrand_graph[canon_kmer] = QualmerVertexData(canon_kmer)
+        # Process each canonical k-mer
+        for canon_kmer in MetaGraphsNext.labels(doublestrand_graph)
+            rc_kmer = BioSequences.reverse_complement(canon_kmer)
+            canon_vertex = doublestrand_graph[canon_kmer]
+
+            # Create forward k-mer vertex if it doesn't exist
+            if !haskey(singlestrand_graph, canon_kmer)
+                if VertexDataType <: KmerVertexData
+                    singlestrand_graph[canon_kmer] = KmerVertexData(canon_kmer)
+                else
+                    singlestrand_graph[canon_kmer] = _new_qualmer_vertex(
+                        qualmer_storage, canon_kmer)
+                end
             end
-        end
 
-        # Create RC k-mer vertex if it doesn't exist and is different from canonical
-        if rc_kmer != canon_kmer && !haskey(singlestrand_graph, rc_kmer)
-            if VertexDataType <: KmerVertexData
-                singlestrand_graph[rc_kmer] = KmerVertexData(rc_kmer)
-            else
-                singlestrand_graph[rc_kmer] = QualmerVertexData(rc_kmer)
+            # Create RC k-mer vertex if it doesn't exist and is different from canonical
+            if rc_kmer != canon_kmer && !haskey(singlestrand_graph, rc_kmer)
+                if VertexDataType <: KmerVertexData
+                    singlestrand_graph[rc_kmer] = KmerVertexData(rc_kmer)
+                else
+                    singlestrand_graph[rc_kmer] = _new_qualmer_vertex(qualmer_storage, rc_kmer)
+                end
             end
-        end
 
-        # Distribute evidence to appropriate vertices
-        for (dataset_id, observations) in canon_vertex.evidence
-            for (obs_id, evidence_set) in observations
-                for evidence in evidence_set
-                    # Determine which vertex to add evidence to based on strand
-                    if evidence.strand == Forward
-                        # Forward evidence goes to canonical k-mer
-                        add_evidence!(singlestrand_graph[canon_kmer], dataset_id, obs_id, evidence)
-                    else
-                        # Reverse evidence goes to RC k-mer (flipped to Forward)
-                        if rc_kmer != canon_kmer
-                            flipped_evidence = flip_evidence_strand(evidence)
-                            add_evidence!(singlestrand_graph[rc_kmer], dataset_id, obs_id, flipped_evidence)
-                        else
-                            # Palindrome (rc == kmer): add the Reverse entry
-                            # unflipped to the same vertex. Flipping it would
-                            # reproduce the Forward entry and collapse in the
-                            # Set. Keeping both preserves the 2x palindrome
-                            # coverage, so singlestrand -> canonical ->
-                            # singlestrand gives a palindrome 2x coverage versus
-                            # the original 1x: this is not an exact inverse.
+            # Distribute evidence to appropriate vertices
+            for (dataset_id, observations) in canon_vertex.evidence
+                for (obs_id, evidence_set) in observations
+                    for evidence in evidence_set
+                        # Determine which vertex to add evidence to based on strand
+                        if evidence.strand == Forward
+                            # Forward evidence goes to canonical k-mer
                             add_evidence!(singlestrand_graph[canon_kmer], dataset_id, obs_id, evidence)
+                        else
+                            # Reverse evidence goes to RC k-mer (flipped to Forward)
+                            if rc_kmer != canon_kmer
+                                flipped_evidence = flip_evidence_strand(evidence)
+                                add_evidence!(singlestrand_graph[rc_kmer], dataset_id, obs_id, flipped_evidence)
+                            else
+                                # Palindrome (rc == kmer): add the Reverse entry
+                                # unflipped to the same vertex. Flipping it would
+                                # reproduce the Forward entry and collapse in the
+                                # Set. Keeping both preserves the 2x palindrome
+                                # coverage, so singlestrand -> canonical ->
+                                # singlestrand gives a palindrome 2x coverage versus
+                                # the original 1x: this is not an exact inverse.
+                                add_evidence!(singlestrand_graph[canon_kmer], dataset_id, obs_id, evidence)
+                            end
                         end
                     end
                 end
             end
         end
-    end
 
-    # Process edges
-    for (canon_src, canon_dst) in MetaGraphsNext.edge_labels(doublestrand_graph)
-        edge_data = doublestrand_graph[canon_src, canon_dst]
+        # Process edges
+        for (canon_src, canon_dst) in MetaGraphsNext.edge_labels(doublestrand_graph)
+            edge_data = doublestrand_graph[canon_src, canon_dst]
 
-        rc_src = BioSequences.reverse_complement(canon_src)
-        rc_dst = BioSequences.reverse_complement(canon_dst)
+            rc_src = BioSequences.reverse_complement(canon_src)
+            rc_dst = BioSequences.reverse_complement(canon_dst)
 
-        # Distribute edge evidence based on strand
-        for (dataset_id, observations) in edge_data.evidence
-            for (obs_id, evidence_set) in observations
-                for evidence in evidence_set
-                    if evidence.strand == Forward
-                        # Forward edge: canon_src → canon_dst
-                        if !haskey(singlestrand_graph, canon_src, canon_dst)
-                            if EdgeDataType <: KmerEdgeData
-                                singlestrand_graph[canon_src, canon_dst] = KmerEdgeData()
-                            else
-                                singlestrand_graph[canon_src, canon_dst] = QualmerEdgeData()
+            # Distribute edge evidence based on strand
+            for (dataset_id, observations) in edge_data.evidence
+                for (obs_id, evidence_set) in observations
+                    for evidence in evidence_set
+                        if evidence.strand == Forward
+                            # Forward edge: canon_src → canon_dst
+                            if !haskey(singlestrand_graph, canon_src, canon_dst)
+                                if EdgeDataType <: KmerEdgeData
+                                    singlestrand_graph[canon_src, canon_dst] = KmerEdgeData()
+                                else
+                                    singlestrand_graph[canon_src, canon_dst] = _new_qualmer_edge(
+                                        qualmer_storage)
+                                end
                             end
-                        end
-                        add_evidence!(singlestrand_graph[canon_src, canon_dst],
-                            dataset_id, obs_id, evidence)
-                    else
-                        # Reverse edge: rc_dst → rc_src (note the reversal!)
-                        # When unfolding, reverse strand means we're on the RC sequence
-                        # So the edge goes in the opposite direction on the RC strand
-                        if !haskey(singlestrand_graph, rc_dst, rc_src)
-                            if EdgeDataType <: KmerEdgeData
-                                singlestrand_graph[rc_dst, rc_src] = KmerEdgeData()
-                            else
-                                singlestrand_graph[rc_dst, rc_src] = QualmerEdgeData()
+                            add_evidence!(singlestrand_graph[canon_src, canon_dst],
+                                dataset_id, obs_id, evidence)
+                        else
+                            # Reverse edge: rc_dst → rc_src (note the reversal!)
+                            # When unfolding, reverse strand means we're on the RC sequence
+                            # So the edge goes in the opposite direction on the RC strand
+                            if !haskey(singlestrand_graph, rc_dst, rc_src)
+                                if EdgeDataType <: KmerEdgeData
+                                    singlestrand_graph[rc_dst, rc_src] = KmerEdgeData()
+                                else
+                                    singlestrand_graph[rc_dst, rc_src] = _new_qualmer_edge(
+                                        qualmer_storage)
+                                end
                             end
+                            # Flip evidence to Forward since it's now on the RC sequence
+                            flipped_evidence = flip_evidence_strand(evidence)
+                            add_evidence!(singlestrand_graph[rc_dst, rc_src],
+                                dataset_id, obs_id, flipped_evidence)
                         end
-                        # Flip evidence to Forward since it's now on the RC sequence
-                        flipped_evidence = flip_evidence_strand(evidence)
-                        add_evidence!(singlestrand_graph[rc_dst, rc_src],
-                            dataset_id, obs_id, flipped_evidence)
                     end
                 end
             end
         end
-    end
 
+    finally
+        # Released on every exit, so a failed build leaves no index attached.
+        _compact_end_index!(index_table)
+    end
     return singlestrand_graph
 end
 

@@ -355,6 +355,7 @@ end
 const _VITERBI_CORRECTION_VERTEX_DATA = Union{
     Rhizomorph.KmerVertexData,
     Rhizomorph.QualmerVertexData,
+    Rhizomorph.CompactQualmerVertexData,
     Rhizomorph.BioSequenceVertexData,
     Rhizomorph.QualityBioSequenceVertexData,
     Rhizomorph.StringVertexData,
@@ -809,6 +810,10 @@ function _viterbi_graph_has_reverse_strand_evidence(graph::MetaGraphsNext.MetaGr
                Rhizomorph._normalize_strand(edge_data.dst_strand) == Rhizomorph.Reverse
                 return true
             end
+        elseif edge_data isa Rhizomorph.CompactQualmerEdgeData
+            # Same test on the flat entries, without building the :full view.
+            any(entry -> Rhizomorph._normalize_strand(entry.strand) ==
+                         Rhizomorph.Reverse, edge_data.entries) && return true
         elseif hasproperty(edge_data, :evidence)
             # Any Reverse entry counts, independent of evidence order.
             for dataset_evidence in values(getproperty(edge_data, :evidence))
@@ -871,6 +876,7 @@ function _viterbi_graph_has_quality(graph::MetaGraphsNext.MetaGraph)::Bool
     vertex_type = _correction_vertex_data_type(graph)
     return vertex_type <: Union{
         Rhizomorph.QualmerVertexData,
+        Rhizomorph.CompactQualmerVertexData,
         Rhizomorph.QualityBioSequenceVertexData,
         Rhizomorph.QualityStringVertexData,
         Rhizomorph.UltralightQualityKmerVertexData,
