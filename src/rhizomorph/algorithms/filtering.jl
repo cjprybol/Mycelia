@@ -100,15 +100,7 @@ function filter_top_coverage(graph::MetaGraphsNext.MetaGraph;
     # Extract coverage/depth for each vertex
     coverages = Float64[]
     for label in labels_vec
-        vertex_data = graph[label]
-        depth = if _type_has_evidence_map(typeof(vertex_data))
-            Float64(count_evidence(vertex_data))
-        elseif hasfield(typeof(vertex_data), :coverage)
-            Float64(length(vertex_data.coverage))
-        else
-            1.0
-        end
-        push!(coverages, depth)
+        push!(coverages, Float64(_observation_count(graph[label])))
     end
 
     # Find coverage threshold

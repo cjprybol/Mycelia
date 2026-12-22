@@ -197,6 +197,16 @@ struct LocalPathEnumerationResult{T}
 end
 
 """
+    UNRECORDED_LABEL_OVERLAP
+
+Value of `StrandWeightedEdgeData.label_overlap` for an edge with no recorded
+overlap. Sequence reconstruction then treats the destination vertex as sharing
+all but its last symbol with the source, which is what fixed-length k-mer and
+n-gram graphs imply.
+"""
+const UNRECORDED_LABEL_OVERLAP = -1
+
+"""
     StrandWeightedEdgeData
 
 Edge payload for probabilistic path algorithms with explicit strand tracking.
@@ -205,6 +215,12 @@ Edge payload for probabilistic path algorithms with explicit strand tracking.
 - `weight::Float64`: Edge transition weight
 - `src_strand::StrandOrientation`: Strand at the source vertex
 - `dst_strand::StrandOrientation`: Strand at the destination vertex
+- `label_overlap::Int`: Number of leading symbols of the destination label that
+  the source label already spells, or `UNRECORDED_LABEL_OVERLAP`. Token graphs
+  record 0, n-gram graphs `n - 1`, and overlap graphs the overlap found between
+  the two sequences. `path_to_sequence` appends only what follows the overlap.
+
+The three-argument constructor leaves `label_overlap` unrecorded.
 
 # Example
 ```julia
@@ -219,6 +235,12 @@ struct StrandWeightedEdgeData
     weight::Float64
     src_strand::StrandOrientation
     dst_strand::StrandOrientation
+    label_overlap::Int
+end
+
+function StrandWeightedEdgeData(weight, src_strand, dst_strand)
+    return StrandWeightedEdgeData(
+        weight, src_strand, dst_strand, UNRECORDED_LABEL_OVERLAP)
 end
 
 """
@@ -300,6 +322,98 @@ function edge_quality_weight(edge_data)
     return Float64(count_evidence(edge_data))
 end
 
+# Overlap recorded on an edge payload, or UNRECORDED_LABEL_OVERLAP when the
+# payload type does not carry one.
+function _recorded_edge_overlap(edge_data)::Int
+    edge_data isa StrandWeightedEdgeData && return edge_data.label_overlap
+    hasproperty(edge_data, :overlap_length) && return Int(edge_data.overlap_length)
+    return UNRECORDED_LABEL_OVERLAP
+end
+
+_graph_label_type(::MetaGraphsNext.MetaGraph{<:Any, <:Any, L}) where {L} = L
+
+# True when `dst` starts with everything in `src` after its first character.
+# Both strings must have at least two characters.
+function _repeats_all_but_first_character(src::AbstractString, dst::AbstractString)::Bool
+    src_tail = SubString(src, nextind(src, firstindex(src)))
+    dst_head = SubString(dst, firstindex(dst), prevind(dst, lastindex(dst)))
+    return src_tail == dst_head
+end
+
+"""
+    inferred_ngram_overlap(graph) -> Union{Nothing, Int}
+
+Detect a string graph that is an n-gram graph in everything but the overlap its
+edges record.
+
+Returns `n - 1` when all of these hold, and `nothing` otherwise:
+
+- the graph is directed and its vertex labels are strings of one length `n >= 2`
+- every edge records an overlap of 0
+- on every edge, the destination repeats the last `n - 1` characters of the source
+
+`build_token_graph` records an overlap of 0 unless it is given one, so an n-gram
+graph built through it without the `overlap` keyword fits this description.
+`weighted_graph_from_rhizomorph` and `path_to_sequence` use the inferred value
+for such a graph, so its paths still spell overlapping text rather than
+concatenated n-grams. A token graph whose vertices merely share a length does
+not fit unless every one of its edges also overlaps.
+
+Weighted graphs return `nothing`: their overlaps were resolved when they were
+built. The check stops at the first vertex or edge that rules the pattern out;
+only a graph that fits it is scanned in full.
+
+# Example
+```julia
+grams = ["the", "he ", "e c", " ca", "cat"]
+graph = Mycelia.Rhizomorph.build_token_graph([grams])
+Mycelia.Rhizomorph.inferred_ngram_overlap(graph)  # 2
+```
+"""
+function inferred_ngram_overlap(graph::MetaGraphsNext.MetaGraph)::Union{Nothing, Int}
+    _graph_label_type(graph) <: AbstractString || return nothing
+    Graphs.is_directed(graph.graph) || return nothing
+
+    first_edge = iterate(MetaGraphsNext.edge_labels(graph))
+    first_edge === nothing && return nothing
+    first_src, first_dst = first_edge[1]
+    first_edge_data = graph[first_src, first_dst]
+    first_edge_data isa StrandWeightedEdgeData && return nothing
+    _recorded_edge_overlap(first_edge_data) == 0 || return nothing
+
+    n = length(first_src)
+    n >= 2 || return nothing
+    for label in MetaGraphsNext.labels(graph)
+        length(label) == n || return nothing
+    end
+
+    for (src, dst) in MetaGraphsNext.edge_labels(graph)
+        _recorded_edge_overlap(graph[src, dst]) == 0 || return nothing
+        _repeats_all_but_first_character(src, dst) || return nothing
+    end
+
+    return n - 1
+end
+
+# Overlap to use when appending `dst` after `src` during reconstruction.
+# K-mer labels always imply k - 1 (reduced k-mer edges record 0 for a different
+# reason), so their overlap is reported as unrecorded and handled by the caller.
+function _edge_label_overlap(
+        graph::MetaGraphsNext.MetaGraph, src, dst, inferred_overlap::Union{Nothing, Int})::Int
+    src isa Kmers.Kmer && return UNRECORDED_LABEL_OVERLAP
+    inferred_overlap === nothing || return inferred_overlap
+    haskey(graph, src, dst) || return UNRECORDED_LABEL_OVERLAP
+    return _recorded_edge_overlap(graph[src, dst])
+end
+
+# The part of `sequence` to append after a predecessor that already spells its
+# first `overlap` symbols. An unrecorded overlap means all but the last symbol.
+function _sequence_after_label_overlap(sequence, overlap::Int)
+    isempty(sequence) && return sequence
+    overlap == UNRECORDED_LABEL_OVERLAP && return sequence[end:end]
+    return _suffix_after_overlap(sequence, overlap)
+end
+
 """
     weighted_graph_from_rhizomorph(source_graph; default_weight=1e-10, edge_weight=count_evidence)
 
@@ -310,6 +424,13 @@ entry is `Forward`, otherwise the evidence strand (see
 `preferred_evidence_strand`). Reduced (lightweight/ultralight) edges, which
 carry no strand, are labelled `Forward`. Undirected graphs are expanded into
 bidirectional edges.
+
+Each weighted edge also carries the overlap its source edge records, so that
+`path_to_sequence` can rebuild text from token graphs (overlap 0), n-gram graphs
+(overlap `n - 1`) and overlap graphs alike. K-mer edges leave it unrecorded,
+since their labels always overlap by `k - 1`. A string graph that
+`inferred_ngram_overlap` recognizes as an n-gram graph recorded with overlap 0
+is given `n - 1`, with a warning.
 
 # Arguments
 - `source_graph::MetaGraphsNext.MetaGraph`: Evidence-backed graph to convert
@@ -347,6 +468,16 @@ function weighted_graph_from_rhizomorph(
 
     is_directed = Graphs.is_directed(source_graph.graph)
 
+    inferred_overlap = inferred_ngram_overlap(source_graph)
+    if inferred_overlap !== nothing
+        @warn "weighted_graph_from_rhizomorph: every edge records an overlap of 0, " *
+              "but every vertex is a $(inferred_overlap + 1)-character string that " *
+              "repeats the last $(inferred_overlap) characters of its predecessor. " *
+              "Treating the graph as an n-gram graph with overlap " *
+              "$(inferred_overlap). Build it with build_ngram_graph, or pass " *
+              "overlap = $(inferred_overlap) to build_token_graph, to record this."
+    end
+
     for (src, dst) in MetaGraphsNext.edge_labels(source_graph)
         edge_data = source_graph[src, dst]
         weight_value = Float64(edge_weight(edge_data))
@@ -359,9 +490,12 @@ function weighted_graph_from_rhizomorph(
             # single-strand walk the decoders follow (td-tg05).
             preferred_evidence_strand(edge_data.evidence; default = Forward)
         end
-        weighted[src, dst] = StrandWeightedEdgeData(weight, strand, strand)
+        label_overlap = _edge_label_overlap(source_graph, src, dst, inferred_overlap)
+        weighted[src, dst] = StrandWeightedEdgeData(
+            weight, strand, strand, label_overlap)
         if !is_directed
-            weighted[dst, src] = StrandWeightedEdgeData(weight, strand, strand)
+            weighted[dst, src] = StrandWeightedEdgeData(
+                weight, strand, strand, label_overlap)
         end
     end
 
@@ -2492,26 +2626,27 @@ function path_to_sequence(path::Vector{T}, graph::MetaGraphsNext.MetaGraph) wher
         return _reconstruct_oriented_kmer_path(path, SequenceType, graph)
     end
 
-    # For k-mer paths: first k-mer in full, then add last base of each subsequent k-mer
+    # First vertex in full, then whatever each later vertex adds beyond the
+    # overlap with its predecessor. K-mer labels overlap by k - 1, so they add
+    # their last symbol; other labels add what follows the overlap their edge
+    # records (a token adds all of itself, an n-gram its last character).
+    inferred_overlap = inferred_ngram_overlap(graph)
     if SequenceType <: BioSequences.LongSequence
-        # Start with the first k-mer
         result = SequenceType(string(path[1]))
-
-        # Add last base of each subsequent k-mer
         for i in 2:length(path)
-            kmer_str = string(path[i])
-            last_base = kmer_str[end:end]
-            result = result * SequenceType(last_base)
+            overlap = _edge_label_overlap(graph, path[i - 1], path[i], inferred_overlap)
+            append!(result,
+                _sequence_after_label_overlap(SequenceType(string(path[i])), overlap))
         end
-
         return result
     else
-        # String type: concatenate with overlaps
-        result = string(path[1])
+        buffer = IOBuffer()
+        print(buffer, string(path[1]))
         for i in 2:length(path)
-            result *= string(path[i])[end:end]
+            overlap = _edge_label_overlap(graph, path[i - 1], path[i], inferred_overlap)
+            print(buffer, _sequence_after_label_overlap(string(path[i]), overlap))
         end
-        return result
+        return String(take!(buffer))
     end
 end
 
@@ -2553,34 +2688,34 @@ function path_to_sequence(path::GraphPath{T}, graph::MetaGraphsNext.MetaGraph) w
     first_step = path.steps[1]
     SequenceType = _get_sequence_type_for_path(first_step, graph)
 
-    # Collect sequence parts maintaining proper types
+    # First vertex in full, then whatever each later vertex adds beyond the
+    # overlap with its predecessor: the last symbol for k-mers and for edges
+    # with no recorded overlap, otherwise what follows the recorded overlap.
+    inferred_overlap = inferred_ngram_overlap(graph)
     sequence_parts = Vector{SequenceType}()
 
     for (i, step) in enumerate(path.steps)
+        seq_part = _extract_sequence_from_step(step, graph, SequenceType)
         if i == 1
-            # First k-mer: add the full sequence
-            seq_part = _extract_sequence_from_step(step, graph, SequenceType)
             push!(sequence_parts, seq_part)
         else
-            # Subsequent k-mers: add only the last symbol (overlap by k-1)
-            seq_part = _extract_sequence_from_step(step, graph, SequenceType)
-            if length(seq_part) > 0
-                last_symbol = seq_part[end:end]
-                push!(sequence_parts, last_symbol)
-            end
+            overlap = _edge_label_overlap(
+                graph, path.steps[i - 1].vertex_label, step.vertex_label, inferred_overlap)
+            addition = _sequence_after_label_overlap(seq_part, overlap)
+            isempty(addition) || push!(sequence_parts, addition)
         end
     end
 
-    # Concatenate all parts
-    if isempty(sequence_parts)
-        return _get_empty_sequence_for_label_type(T)
-    end
+    return _join_sequence_parts(sequence_parts)
+end
 
-    result = sequence_parts[1]
-    for part in sequence_parts[2:end]
-        result = result * part
-    end
+_join_sequence_parts(parts::Vector{<:AbstractString}) = join(parts)
 
+function _join_sequence_parts(parts::Vector)
+    result = copy(first(parts))
+    for part in Iterators.drop(parts, 1)
+        append!(result, part)
+    end
     return result
 end
 

@@ -1612,3 +1612,31 @@ const QualityReducedEdgeData = Union{
     UltralightQualityEdgeData, LightweightQualityEdgeData
 }
 const QualityReducedData = Union{QualityReducedVertexData, QualityReducedEdgeData}
+
+# ============================================================================
+# Observation Count for Any Memory Profile
+# ============================================================================
+
+"""
+    _observation_count(data) -> Int
+
+Number of observations behind a vertex or edge payload, whichever memory profile
+stores it.
+
+`:full` and `:compact` payloads count their evidence entries and the reduced
+profiles report their aggregated `total_count`, both through `count_evidence`.
+A payload defined outside Rhizomorph that has a `coverage` field counts its
+elements, and any other payload counts as a single observation.
+
+Callers that report depth or support (GFA segment depth, coverage filtering,
+path support) use this so that a reduced graph is not read as depth 1
+everywhere.
+"""
+_observation_count(data::AllReducedData)::Int = count_evidence(data)
+
+function _observation_count(data)::Int
+    data_type = typeof(data)
+    _type_has_evidence_map(data_type) && return count_evidence(data)
+    hasfield(data_type, :coverage) && return length(data.coverage)
+    return 1
+end

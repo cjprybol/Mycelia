@@ -103,7 +103,7 @@ end
 # ============================================================================
 
 """
-    build_token_graph(token_sequences; dataset_id="dataset_01")
+    build_token_graph(token_sequences; dataset_id="dataset_01", overlap=0)
 
 Build a token adjacency graph from tokenized sequences.
 
@@ -114,6 +114,12 @@ sequence. This is analogous to n-gram graphs, but uses external tokenization
 # Arguments
 - `token_sequences::Vector{Vector{String}}`: Tokenized sequences (one vector per observation)
 - `dataset_id::String="dataset_01"`: Dataset identifier for evidence tracking
+- `overlap::Int=0`: Number of characters each token shares with the token before
+  it. Leave it at 0 for real tokens, which do not overlap. Pass `n - 1` when the
+  "tokens" are sliding n-grams, so that the graph records the overlap that
+  `write_gfa_next`, `collapse_linear_chains!` and `path_to_sequence` use to
+  rebuild text. Throws `ArgumentError` when it is negative, or when an adjacent
+  pair of tokens does not share that many characters.
 
 # Returns
 - `MetaGraphsNext.MetaGraph`: Directed graph with token vertices and adjacency edges
@@ -127,15 +133,22 @@ tokens = [
 graph = build_token_graph(tokens; dataset_id="tokens_en")
 stats = get_graph_statistics(graph)
 println(stats)
+
+# Sliding 3-grams supplied as tokens
+grams = ["the", "he ", "e c", " ca", "cat"]
+ngram_graph = build_token_graph([grams]; overlap = 2)
 ```
 """
 function build_token_graph(
         token_sequences::Vector{Vector{String}};
-        dataset_id::String = "dataset_01"
+        dataset_id::String = "dataset_01",
+        overlap::Int = 0
 )
     if isempty(token_sequences)
         error("Cannot build token graph from empty token sequence vector")
     end
+    overlap >= 0 ||
+        throw(ArgumentError("overlap must be non-negative, got $(overlap)"))
 
     graph = MetaGraphsNext.MetaGraph(
         Graphs.DiGraph();
@@ -164,7 +177,13 @@ function build_token_graph(
             src_token = tokens[i]
             dst_token = tokens[i + 1]
             if !haskey(graph, src_token, dst_token)
-                graph[src_token, dst_token] = StringEdgeData(0)
+                if overlap > 0 && !_tokens_share_overlap(src_token, dst_token, overlap)
+                    throw(ArgumentError(
+                        "overlap = $(overlap) does not hold between adjacent tokens " *
+                        "$(repr(src_token)) and $(repr(dst_token)): the second must " *
+                        "start with the last $(overlap) characters of the first"))
+                end
+                graph[src_token, dst_token] = StringEdgeData(overlap)
             end
             edge_data = graph[src_token, dst_token]
             add_evidence!(edge_data, dataset_id, observation_id,
@@ -173,6 +192,13 @@ function build_token_graph(
     end
 
     return graph
+end
+
+# True when `dst` starts with the last `overlap` characters of `src`.
+function _tokens_share_overlap(
+        src::AbstractString, dst::AbstractString, overlap::Int)::Bool
+    (length(src) >= overlap && length(dst) >= overlap) || return false
+    return last(src, overlap) == first(dst, overlap)
 end
 
 """
