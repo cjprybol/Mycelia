@@ -416,14 +416,7 @@ function calculate_path_support(graph::MetaGraphsNext.MetaGraph, path::Vector)
     total_support = 0
     for vertex in path
         if haskey(graph, vertex)
-            vertex_data = graph[vertex]
-            if _type_has_evidence_map(typeof(vertex_data))
-                total_support += count_evidence(vertex_data)
-            elseif hasfield(typeof(vertex_data), :coverage)
-                total_support += length(vertex_data.coverage)
-            else
-                total_support += 1
-            end
+            total_support += _observation_count(graph[vertex])
         end
     end
     return total_support

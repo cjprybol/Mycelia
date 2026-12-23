@@ -1648,6 +1648,15 @@ end
 # N-gram Graph Construction (String-based)
 # ============================================================================
 
+# Character n-grams of `text`, each with the 1-based character position of its
+# first character. Windows are taken over characters, never bytes, so multibyte
+# text is not sliced inside a character. Text shorter than `n` characters yields
+# no n-grams.
+function _ngrams_with_positions(text::AbstractString, n::Int)::Vector{Tuple{String, Int}}
+    chars = collect(text)
+    return [(String(chars[i:(i + n - 1)]), i) for i in 1:(length(chars) - n + 1)]
+end
+
 """
     build_ngram_graph_singlestrand(strings, n; dataset_id="dataset_01")
 
@@ -1706,17 +1715,8 @@ function build_ngram_graph_singlestrand(
     for (string_idx, input_string) in enumerate(strings)
         observation_id = "string_$(lpad(string_idx, 6, '0'))"
 
-        chars = collect(input_string)
-        char_count = length(chars)
-
-        # Skip strings shorter than n (by character count)
-        if char_count < n
-            continue
-        end
-
-        # Extract n-grams with positions (1-indexed)
-        ngrams_with_positions = [(String(chars[i:(i + n - 1)]), i)
-                                 for i in 1:(char_count - n + 1)]
+        # Strings shorter than n characters yield no n-grams.
+        ngrams_with_positions = _ngrams_with_positions(input_string, n)
 
         # Add vertices and evidence
         for (ngram, position) in ngrams_with_positions
@@ -1786,14 +1786,8 @@ function add_observations_to_ngram_graph!(
     for (string_idx, input_string) in enumerate(strings)
         observation_id = "string_$(lpad(string_idx, 6, '0'))"
 
-        # Skip strings shorter than n
-        if length(input_string) < n
-            continue
-        end
-
-        # Extract n-grams with positions
-        ngrams_with_positions = [(input_string[i:(i + n - 1)], i)
-                                 for i in 1:(length(input_string) - n + 1)]
+        # Strings shorter than n characters yield no n-grams.
+        ngrams_with_positions = _ngrams_with_positions(input_string, n)
 
         # Add vertices and evidence
         for (ngram, position) in ngrams_with_positions
@@ -2003,15 +1997,7 @@ function build_ngram_graph_singlestrand_lightweight(
     for (string_idx, input_string) in enumerate(strings)
         observation_id = "string_$(lpad(string_idx, 6, '0'))"
 
-        chars = collect(input_string)
-        char_count = length(chars)
-
-        if char_count < n
-            continue
-        end
-
-        ngrams_with_positions = [(String(chars[i:(i + n - 1)]), i)
-                                 for i in 1:(char_count - n + 1)]
+        ngrams_with_positions = _ngrams_with_positions(input_string, n)
 
         for (ngram, position) in ngrams_with_positions
             if !haskey(graph, ngram)
@@ -2056,12 +2042,7 @@ function add_observations_to_ngram_graph_lightweight!(
     for (string_idx, input_string) in enumerate(strings)
         observation_id = "string_$(lpad(string_idx, 6, '0'))"
 
-        if length(input_string) < n
-            continue
-        end
-
-        ngrams_with_positions = [(input_string[i:(i + n - 1)], i)
-                                 for i in 1:(length(input_string) - n + 1)]
+        ngrams_with_positions = _ngrams_with_positions(input_string, n)
 
         for (ngram, position) in ngrams_with_positions
             if !haskey(graph, ngram)
@@ -2256,15 +2237,7 @@ function build_ngram_graph_singlestrand_ultralight(
     for (string_idx, input_string) in enumerate(strings)
         observation_id = "string_$(lpad(string_idx, 6, '0'))"
 
-        chars = collect(input_string)
-        char_count = length(chars)
-
-        if char_count < n
-            continue
-        end
-
-        ngrams_with_positions = [(String(chars[i:(i + n - 1)]), i)
-                                 for i in 1:(char_count - n + 1)]
+        ngrams_with_positions = _ngrams_with_positions(input_string, n)
 
         for (ngram, position) in ngrams_with_positions
             if !haskey(graph, ngram)
@@ -2309,12 +2282,7 @@ function add_observations_to_ngram_graph_ultralight!(
     for (string_idx, input_string) in enumerate(strings)
         observation_id = "string_$(lpad(string_idx, 6, '0'))"
 
-        if length(input_string) < n
-            continue
-        end
-
-        ngrams_with_positions = [(input_string[i:(i + n - 1)], i)
-                                 for i in 1:(length(input_string) - n + 1)]
+        ngrams_with_positions = _ngrams_with_positions(input_string, n)
 
         for (ngram, position) in ngrams_with_positions
             if !haskey(graph, ngram)
@@ -2857,14 +2825,23 @@ Find the length of odd-length overlap between suffix of str1 and prefix of str2.
 Only considers odd-length overlaps to avoid ambiguities with even-length palindromes.
 Returns the longest odd-length overlap if >= min_overlap, otherwise 0.
 
+Lengths are counted in characters, so the result is the same for ASCII and
+multibyte text.
+
 # Examples
 ```julia
-find_overlap_length("ATCGATCG", "TCGATCGA", 3)  # Returns 5 (CGATC, skips even length 6)
+find_overlap_length("ATCGATCG", "TCGATCGA", 3)  # Returns 7 (TCGATCG)
+find_overlap_length("AACGTA", "CGTACC", 3)      # Returns 0 (the only overlap, CGTA, is even)
 find_overlap_length("HELLO", "WORLD", 3)        # Returns 0 (no overlap)
 ```
 """
 function find_overlap_length(str1::String, str2::String, min_overlap::Int)
-    max_possible_overlap = min(length(str1), length(str2))
+    # Compared as characters: indexing a String by character count lands inside
+    # a multibyte character.
+    chars1 = collect(str1)
+    chars2 = collect(str2)
+    length1 = length(chars1)
+    max_possible_overlap = min(length1, length(chars2))
 
     # Try overlaps from longest to shortest, ONLY ODD LENGTHS
     for overlap_len in max_possible_overlap:-1:min_overlap
@@ -2874,9 +2851,8 @@ function find_overlap_length(str1::String, str2::String, min_overlap::Int)
         end
 
         # Check if suffix of str1 matches prefix of str2
-        suffix_start = length(str1) - overlap_len + 1
-        suffix = str1[suffix_start:end]
-        prefix = str2[1:overlap_len]
+        suffix = view(chars1, (length1 - overlap_len + 1):length1)
+        prefix = view(chars2, 1:overlap_len)
 
         if suffix == prefix
             return overlap_len
@@ -3055,7 +3031,7 @@ Only considers odd-length overlaps.
 ```julia
 seq1 = dna"ATCGATCG"
 seq2 = dna"TCGATCGA"
-find_biosequence_overlap_length(seq1, seq2, 3)  # Returns 5 (CGATC)
+find_biosequence_overlap_length(seq1, seq2, 3)  # Returns 7 (TCGATCG)
 ```
 """
 function find_biosequence_overlap_length(

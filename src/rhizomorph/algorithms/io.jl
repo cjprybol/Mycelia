@@ -59,15 +59,7 @@ function write_gfa_next(graph::MetaGraphsNext.MetaGraph, outfile::AbstractString
         vertex_id_map = Dict()
         for (i, label) in enumerate(MetaGraphsNext.labels(graph))
             vertex_data = graph[label]
-
-            # Calculate depth from evidence
-            depth = if _type_has_evidence_map(typeof(vertex_data))
-                count_evidence(vertex_data)
-            elseif hasfield(typeof(vertex_data), :coverage)
-                length(vertex_data.coverage)
-            else
-                1
-            end
+            depth = _observation_count(vertex_data)
 
             # Extract sequence from vertex data
             sequence = if label isa Kmers.Kmer || label isa BioSequences.BioSequence ||
@@ -288,13 +280,7 @@ function write_gfa_canonical(graph::MetaGraphsNext.MetaGraph, outfile::AbstractS
         vertex_index = Dict{eltype(labels), Int}()
         for (i, label) in enumerate(labels)
             vertex_data = graph[label]
-            depth = if _type_has_evidence_map(typeof(vertex_data))
-                count_evidence(vertex_data)
-            elseif hasfield(typeof(vertex_data), :coverage)
-                length(vertex_data.coverage)
-            else
-                1
-            end
+            depth = _observation_count(vertex_data)
             sequence = string(label)
             seg_id = segment_naming == :sequence ? sequence : string(i)
             vertex_id_map[label] = seg_id
